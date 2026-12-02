@@ -23,6 +23,17 @@ from pyramid.exceptions import ConfigurationError
 from warehouse.oidc.public_keys import load_kms_key, load_verification_key
 
 _SIGNING_ALGORITHM = "RSASSA_PKCS1_V1_5_SHA_256"
+# A malformed HTTP success body can raise a Python decoder or shape error.
+# Both those errors and SDK errors may retain the raw response as data.
+_KMS_RESPONSE_ERRORS = (
+    BotoCoreError,
+    ClientError,
+    AttributeError,
+    KeyError,
+    RecursionError,
+    TypeError,
+    ValueError,
+)
 _KEY_ID = r"(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|mrk-[0-9a-f]{32})"
 _KMS_ARN = r"arn:(?P<partition>[a-z0-9-]+):kms:(?P<region>[a-z0-9-]+):[0-9]{12}:"
 _KEY_ARN = re.compile(rf"(?P<authority>{_KMS_ARN})key/(?P<id>{_KEY_ID})")
@@ -40,7 +51,12 @@ class _KMSSigningAlgorithm(RSAAlgorithm):
 
     def sign(self, msg, key):
         try:
-            response = self.client_for_process(getpid()).sign(
+            client = self.client_for_process(getpid())
+            if not _matches_kms_key(
+                self.arn, self.arn, client.meta.region_name, client.meta.partition
+            ):
+                raise RuntimeError("KMS worker does not match the signing authority")
+            response = client.sign(
                 KeyId=self.arn,
                 Message=sha256(msg).digest(),
                 MessageType="DIGEST",
@@ -53,7 +69,7 @@ class _KMSSigningAlgorithm(RSAAlgorithm):
                 and self.verify(msg, key, response["Signature"])
             ):
                 return response["Signature"]
-        except BotoCoreError, ClientError, KeyError, TypeError:
+        except _KMS_RESPONSE_ERRORS:
             pass
         # The SDK exception may contain service-provided diagnostics.
         raise RuntimeError("KMS upload token signing failed")
@@ -193,15 +209,8 @@ def load_keys(settings) -> JWTKeys:
             and _SIGNING_ALGORITHM in response["SigningAlgorithms"]
             and public == keys[kid]
         )
-    except (
-        BotoCoreError,
-        ClientError,
-        KeyError,
-        TypeError,
-        ValueError,
-        UnsupportedAlgorithm,
-    ):
-        raise ConfigurationError("Could not validate KMS upload signing key") from None
+    except (*_KMS_RESPONSE_ERRORS, UnsupportedAlgorithm):
+        valid = False
     if not valid:
         raise ConfigurationError(
             "KMS signing key does not match JWT verification configuration"

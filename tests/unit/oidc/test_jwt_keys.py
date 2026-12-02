@@ -320,3 +320,24 @@ def test_malformed_locator_stays_local(rsa_key, mocker, locator):
         load_keys(settings)
     session.assert_not_called()
     assert locator not in str(error.value)
+
+
+def test_wrong_worker_region_stops_before_sign(kms, mocker):
+    settings, public, stub = kms
+    stub.add_response("get_public_key", public, {"KeyId": _ALIAS})
+    keys = load_keys(settings)
+    mocker.patch.object(stub.client.meta.config, "region_name", "us-west-2")
+    sign = mocker.spy(stub.client, "sign")
+    with pytest.raises(RuntimeError, match="signing authority"):
+        keys.encode({"example": "local"})
+    sign.assert_not_called()
+
+
+def test_malformed_kms_reply_discards_decoder_object(kms, mocker):
+    settings, _, stub = kms
+    client = stub.client
+    failure = AttributeError("malformed response", obj=["local diagnostic sentinel"])
+    mocker.patch.object(client, "get_public_key", side_effect=failure)
+    with pytest.raises(ConfigurationError) as error:
+        load_keys(settings)
+    assert error.value.__context__ is None
