@@ -245,6 +245,9 @@ def permits(request, context, permission):
     # Project.__acl__ traverses ORM relationships, including publishers and
     # project owners. Evaluate it with a fresh identity map on the request's
     # existing transaction so earlier loads cannot hide membership or freeze changes.
+    # The separate ACL session sees SQL writes, including pending changes
+    # from this request once its unit of work has been flushed.
+    request.db.flush()  # ast-grep-ignore: db-flush -- share pending ACL edits
     with Session(
         bind=request.db.connection(), join_transaction_mode="rollback_only"
     ) as db:
