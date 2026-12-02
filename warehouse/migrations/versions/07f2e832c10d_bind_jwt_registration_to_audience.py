@@ -20,4 +20,12 @@ def upgrade():
 
 
 def downgrade():
+    # Prevent issuance between the check and the DDL that removes the binding.
+    op.execute("LOCK TABLE issued_jwts IN ACCESS EXCLUSIVE MODE")
+    if op.get_bind().scalar(
+        sa.text("SELECT EXISTS (SELECT FROM issued_jwts WHERE audience IS NOT NULL)")
+    ):
+        raise RuntimeError(
+            "Drain audience-bound JWT registrations before dropping their audience"
+        )
     op.drop_column("issued_jwts", "audience")

@@ -41,7 +41,14 @@ Stubber and RSA signatures. No provider or cloud account is required.
    assignments stable until all older issuers and readers drain and their
    last possible token expires, including clock margin. Earlier issuers leave
    the purpose empty. Earlier readers enforce the signed audience string alone.
-   Before dropping the column, restore the prior application on every worker.
+   Before dropping the column, stop issuing bound grants. Keep the verifier,
+   burn handler and cleanup worker running through the last grant's lifetime
+   and cleanup retention interval. Confirm that
+   `SELECT count(*) FROM issued_jwts WHERE audience IS NOT NULL` returns zero.
+   Then drain those workers and restore the prior application on every worker.
+   Downgrade takes a table lock and refuses to discard a bound registration.
+   After a lock timeout, finish draining readers and writers and retry from the
+   current revision. Keep audience labels stable for remaining old grants.
    Schedule the hourly cleanup task through the usual Beat and worker setup.
    Before upgrading exchange workers, confirm their replay-cache ACL allows
    Redis 7.0 or newer `SET` on provider replay keys. Both formats pipeline
