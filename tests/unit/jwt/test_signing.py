@@ -6,7 +6,6 @@ import boto3.session
 import jwt
 import pytest
 
-from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 from cryptography.hazmat.primitives import serialization
 from jwt.utils import base64url_decode
@@ -198,10 +197,10 @@ def test_public_key_lookup_error_identifies_kms_call(kms_stubber, signing_settin
     )
     with pytest.raises(
         ConfigurationError,
-        match=f"KMS GetPublicKey failed for JWT_KMS_KEY_ID '{KMS_ALIAS}'",
+        match="could not read its KMS public key",
     ) as error:
         KMSJWTSignerService.from_settings(signing_settings)
-    assert isinstance(error.value.__cause__, ClientError)
+    assert error.value.__context__ is None
 
 
 def test_kms_signing_error_propagates(
@@ -217,8 +216,9 @@ def test_kms_signing_error_propagates(
         expected_params=sign_request(sign(), CURRENT_ARN),
     )
     signer = KMSJWTSignerService.from_settings(signing_settings)
-    with pytest.raises(ClientError, match="KMSInternalException"):
+    with pytest.raises(RuntimeError, match="KMS upload token signing failed") as error:
         signer.sign(claims)
+    assert error.value.__context__ is None
 
 
 def test_invalid_verification_pem_fails_before_kms_access(signing_settings, mocker):
@@ -365,3 +365,14 @@ def test_malformed_locator_stays_local(signing_settings, mocker, locator):
         KMSJWTSignerService.from_settings(signing_settings)
     session.assert_not_called()
     assert locator not in str(error.value)
+
+
+def test_malformed_kms_reply_discards_decoder_object(
+    kms_stubber, signing_settings, mocker
+):
+    client = kms_stubber.client
+    failure = AttributeError("malformed response", obj=["local diagnostic sentinel"])
+    mocker.patch.object(client, "get_public_key", side_effect=failure)
+    with pytest.raises(ConfigurationError) as error:
+        KMSJWTSignerService.from_settings(signing_settings)
+    assert error.value.__context__ is None
