@@ -22,6 +22,17 @@ from warehouse.jwt.profile import MEDIA_TYPE
 from warehouse.jwt.public_keys import load_kms_key
 
 _KMS_ALGORITHM = "RSASSA_PKCS1_V1_5_SHA_256"
+# A malformed HTTP success body can raise a Python decoder or shape error.
+# Both those errors and SDK errors may retain the raw response as data.
+_KMS_RESPONSE_ERRORS = (
+    BotoCoreError,
+    ClientError,
+    AttributeError,
+    KeyError,
+    RecursionError,
+    TypeError,
+    ValueError,
+)
 _KEY_ID = r"(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|mrk-[0-9a-f]{32})"
 _KMS_ARN = r"arn:(?P<partition>[a-z0-9-]+):kms:(?P<region>[a-z0-9-]+):[0-9]{12}:"
 _KEY_ARN = re.compile(rf"(?P<authority>{_KMS_ARN})key/(?P<id>{_KEY_ID})")
@@ -50,17 +61,22 @@ class _KMSSigningAlgorithm(RSAAlgorithm):
         self.arn = arn
 
     def sign(self, msg, key):
-        client = self.client_for_process(getpid())
-        if not _matches_kms_key(
-            self.arn, self.arn, client.meta.region_name, client.meta.partition
-        ):
-            raise RuntimeError("KMS worker does not match the signing authority")
-        response = client.sign(
-            KeyId=self.arn,
-            MessageType="DIGEST",
-            Message=sha256(msg).digest(),
-            SigningAlgorithm=_KMS_ALGORITHM,
-        )
+        try:
+            client = self.client_for_process(getpid())
+            if not _matches_kms_key(
+                self.arn, self.arn, client.meta.region_name, client.meta.partition
+            ):
+                raise RuntimeError("KMS worker does not match the signing authority")
+            response = client.sign(
+                KeyId=self.arn,
+                MessageType="DIGEST",
+                Message=sha256(msg).digest(),
+                SigningAlgorithm=_KMS_ALGORITHM,
+            )
+        except _KMS_RESPONSE_ERRORS:
+            response = None
+        if response is None:
+            raise RuntimeError("KMS upload token signing failed")
         if (
             response["KeyId"] != self.arn
             or response["SigningAlgorithm"] != _KMS_ALGORITHM
@@ -124,10 +140,10 @@ class KMSJWTSignerService:
                 )
             region = client.meta.region_name
             response = client.get_public_key(KeyId=kms_id)
-        except (BotoCoreError, ClientError, ValueError) as exc:
-            raise ConfigurationError(
-                "JWT signer could not read its KMS public key"
-            ) from exc
+        except _KMS_RESPONSE_ERRORS:
+            response = None
+        if response is None:
+            raise ConfigurationError("JWT signer could not read its KMS public key")
 
         arn = response.get("KeyId")
         if (

@@ -161,9 +161,9 @@ def test_sign_failure_propagates(kms, monkeypatch):
     service = signer(kms)
     failure = ClientError({"Error": {"Code": "KMSInternalException"}}, "Sign")
     monkeypatch.setattr(kms, "sign", Mock(side_effect=failure))
-    with pytest.raises(ClientError) as raised:
+    with pytest.raises(RuntimeError, match="KMS upload token signing failed") as raised:
         service.sign({"sub": "test"})
-    assert raised.value is failure
+    assert raised.value.__context__ is None
 
 
 def test_get_public_key_failure_blocks_startup(kms, monkeypatch):
@@ -171,7 +171,7 @@ def test_get_public_key_failure_blocks_startup(kms, monkeypatch):
     monkeypatch.setattr(kms, "get_public_key", Mock(side_effect=failure))
     with pytest.raises(ConfigurationError, match="could not read") as raised:
         signer(kms)
-    assert raised.value.__cause__ is failure
+    assert raised.value.__context__ is None
 
 
 @pytest.mark.parametrize("field", ["KeyId", "SigningAlgorithm"])
@@ -353,3 +353,12 @@ def test_malformed_locator_stays_local(rsa_keys, mocker, locator):
         )
     session.assert_not_called()
     assert locator not in str(error.value)
+
+
+def test_malformed_kms_reply_discards_decoder_object(kms, mocker):
+    client = kms
+    failure = AttributeError("malformed response", obj=["local diagnostic sentinel"])
+    mocker.patch.object(client, "get_public_key", side_effect=failure)
+    with pytest.raises(ConfigurationError) as error:
+        signer(kms)
+    assert error.value.__context__ is None
