@@ -1,5 +1,9 @@
 # Publisher upload JWT trial
 
+Run `make serve-jwt` to use the local KMS emulator. The
+[local signing guide](getting-started.md#local-jwt-signing) includes a
+repeatable upload and revocation example that needs no cloud account.
+
 The OIDC exchange accepts `{"token": "<provider assertion>", "token_format": "jwt"}`.
 The successful response includes `success`, `token` and `expires` (Unix seconds).
 Use the returned token as a Bearer credential on `POST /legacy/`; one credential
