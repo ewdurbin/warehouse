@@ -735,6 +735,8 @@ def burn_oidc_issued_token(request: Request):
         IMacaroonService, context=None
     )
 
+    _require_writable_registry(request)
+
     try:
         # NOTE: We intentionally don't use `macaroon_service.verify` here, since
         # that would verify caveats, which don't matter (and don't adhere to the burn
@@ -766,19 +768,22 @@ def burn_oidc_issued_token(request: Request):
         )
         return _accepted(request=request)
 
-    for project in macaroon.oidc_publisher.projects:
+    publisher = macaroon.oidc_publisher
+    if not macaroon_service.revoke_publisher_macaroon(macaroon.id, publisher.id):
+        return _accepted(request=request)
+
+    for project in publisher.projects:
         project.record_event(
             tag=EventTag.Project.ShortLivedAPITokenRevoked,
             request=request,
             additional={},
         )
 
-    macaroon_service.delete_macaroon(str(macaroon.id))
     request.metrics.increment(
         "warehouse.oidc.burn_oidc_issued_token",
         tags=[
             "status:success",
-            f"publisher_name:{macaroon.oidc_publisher.publisher_name}",
+            f"publisher_name:{publisher.publisher_name}",
         ],
     )
 
