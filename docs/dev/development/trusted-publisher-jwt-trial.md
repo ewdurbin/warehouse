@@ -1,5 +1,9 @@
 # Trusted Publisher upload JWT trial
 
+Run `make serve-jwt` to use the local KMS emulator. The
+[local signing guide](getting-started.md#local-jwt-signing) includes a
+repeatable upload and revocation example that needs no cloud account.
+
 The OIDC exchange accepts an optional JSON field, `token_format`. Send
 `"jwt"` to request a Warehouse RS256 upload credential. Check the response
 for `success`, `token`, and `expires` (Unix seconds). Without that field
