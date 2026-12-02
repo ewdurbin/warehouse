@@ -7,7 +7,10 @@ import uuid
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
+import jwt
 import pytest
+
+from sqlalchemy import update
 
 from tests.common.db.accounts import UserFactory
 from tests.common.db.macaroons import MacaroonFactory
@@ -29,6 +32,7 @@ from tests.common.db.packaging import (
     ProjectFactory,
     RoleFactory,
 )
+from warehouse.accounts.models import User
 from warehouse.admin.flags import AdminFlag, AdminFlagValue
 from warehouse.events.tags import EventTag
 from warehouse.macaroons import caveats
@@ -48,6 +52,7 @@ from warehouse.oidc.views import (
 )
 from warehouse.organizations.models import (
     OIDCIssuerType,
+    Organization,
     OrganizationProject,
     OrganizationRoleType,
 )
@@ -148,6 +153,22 @@ def test_mint_token_from_oidc_invalid_payload(db_request, body):
         assert isinstance(err["description"], str)
 
 
+@pytest.mark.parametrize("second", ["jwt", "macaroon"])
+def test_mint_rejects_duplicate_format_before_checking_assertion(
+    db_request, mocker, second
+):
+    decode = mocker.patch.object(views.jwt, "decode")
+    db_request.body = (
+        '{"token":"invalid","token_format":"jwt","token_form\\u0061t":"' + second + '"}'
+    )
+
+    result = views.mint_token_from_oidc(db_request)
+
+    assert db_request.response.status_code == http.HTTPStatus.UNPROCESSABLE_ENTITY
+    assert result["errors"][0]["code"] == "invalid-payload"
+    decode.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -176,6 +197,59 @@ def test_mint_token_from_oidc_invalid_payload_malformed_jwt(db_request, body):
         assert err["description"] == "malformed JWT"
 
 
+@pytest.mark.parametrize("field", ["iat", "nbf", "exp"])
+@pytest.mark.parametrize(
+    ("value", "accepted"),
+    [
+        ("opaque-value", False),
+        ("1__2", False),
+        ("\x1c12", False),
+        ("\u2003+1_٢\t", True),
+        ("-12", True),
+        (1.5, True),
+    ],
+)
+def test_issuer_discovery_preserves_numeric_date_syntax(field, value, accepted):
+    token = jwt.encode({"iss": "issuer", field: value}, key=None, algorithm="none")
+    assert views._unverified_issuer(token) == ("issuer" if accepted else None)
+
+
+def test_issuer_discovery_bounds_critical_header_errors(mocker):
+    header = {"crit": ["private-extension"], "private-extension": True}
+    token = jwt.encode({"iss": "issuer"}, key=None, algorithm="none", headers=header)
+    decoder = mocker.spy(views.jwt, "decode")
+    assert views._unverified_issuer(token) is None
+    decoder.assert_not_called()
+
+
+@pytest.mark.parametrize("payload", ["", "a" * 16384])
+def test_issuer_discovery_skips_detached_payload(mocker, payload):
+    header = jwt.utils.base64url_encode(b'{"alg":"RS256","b64":false,"crit":["b64"]}')
+    preflight = mocker.spy(views, "_provider_document")
+    token = f"{header.decode()}.{payload}."
+    assert views._unverified_issuer(token) is None
+    assert preflight.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        ({"crit": ["b64"], "b64": True}, "issuer"),
+        ({"crit": ["b64"]}, None),
+        ({"crit": []}, None),
+        ({"crit": "b64"}, None),
+        ({"crit": [{}]}, None),
+    ],
+)
+def test_issuer_discovery_preserves_critical_header_checks(header, expected):
+    # PyJWT's encoder omits an explicit true b64 flag. Preserve the exact
+    # protected header when testing issuer discovery before verification.
+    protected = jwt.utils.base64url_encode(json.dumps(header).encode()).decode()
+    payload = jwt.utils.base64url_encode(b'{"iss":"issuer"}').decode()
+    token = f"{protected}.{payload}."
+    assert views._unverified_issuer(token) == expected
+
+
 def test_mint_token_from_oidc_jwt_decode_leaky_exception(mocker, db_request):
     capture_message = mocker.patch.object(
         views.sentry_sdk, "capture_message", autospec=True
@@ -185,7 +259,7 @@ def test_mint_token_from_oidc_jwt_decode_leaky_exception(mocker, db_request):
     db_request.body = json.dumps({"token": DUMMY_GITHUB_OIDC_JWT})
     resp = views.mint_token_from_oidc(db_request)
 
-    capture_message.assert_called_once_with("jwt.decode raised generic error: oops")
+    capture_message.assert_called_once_with("Unexpected JWT decoding error")
 
     assert db_request.response.status_code == http.HTTPStatus.UNPROCESSABLE_ENTITY
     assert resp["message"] == "Token request failed"
@@ -194,6 +268,19 @@ def test_mint_token_from_oidc_jwt_decode_leaky_exception(mocker, db_request):
         assert isinstance(err, dict)
         assert err["code"] == "invalid-payload"
         assert err["description"] == "malformed JWT"
+
+
+@pytest.mark.parametrize("issuer", ["a\x00b", "a\ud800b", ["issuer"]])
+def test_mint_rejects_unusable_issuer_before_lookup(db_request, mocker, issuer):
+    mocker.patch.object(views.jwt, "decode", return_value={"iss": issuer})
+    lookup = mocker.patch.object(views, "lookup_custom_issuer_type")
+    db_request.body = json.dumps({"token": DUMMY_GITHUB_OIDC_JWT})
+
+    response = views.mint_token_from_oidc(db_request)
+
+    assert db_request.response.status_code == http.HTTPStatus.UNPROCESSABLE_ENTITY
+    assert response["errors"][0]["code"] == "invalid-payload"
+    lookup.assert_not_called()
 
 
 def test_mint_token_from_oidc_unknown_issuer(db_request, metrics):
@@ -219,7 +306,6 @@ def test_mint_token_from_oidc_unknown_issuer(db_request, metrics):
         assert err["description"] == "unknown trusted publishing issuer"
     metrics.increment.assert_called_once_with(
         "warehouse.oidc.mint_token_from_oidc.unknown_issuer",
-        tags=["issuer_url:nonexistent-issuer"],
     )
 
 
@@ -275,7 +361,7 @@ def test_mint_token_from_oidc_creates_expected_service(
         IOIDCPublisherService, name=service_name
     )
     mint_token.assert_called_once_with(
-        oidc_service, token, unverified_issuer, db_request
+        oidc_service, token, unverified_issuer, db_request, token_format="macaroon"
     )
 
 
@@ -337,9 +423,10 @@ def test_mint_token_trusted_publisher_lookup_fails(mocker, pyramid_request):
     ]
 
 
-def test_mint_token_duplicate_token(mocker, pyramid_request):
+@pytest.mark.parametrize("replay_in_pending_lookup", [True, False])
+def test_mint_token_duplicate_token(mocker, db_request, replay_in_pending_lookup):
     def find_publishers_mockup(_, pending: bool = False):
-        if pending is False:
+        if pending == replay_in_pending_lookup:
             raise errors.ReusedTokenError("some message")
         raise errors.InvalidPublisherError("some message")
 
@@ -349,9 +436,10 @@ def test_mint_token_duplicate_token(mocker, pyramid_request):
     oidc_service.find_publisher.side_effect = find_publishers_mockup
 
     response = views.mint_token(
-        oidc_service, DUMMY_GITHUB_OIDC_JWT, claims["iss"], pyramid_request
+        oidc_service, DUMMY_GITHUB_OIDC_JWT, claims["iss"], db_request
     )
-    assert pyramid_request.response.status_code == http.HTTPStatus.UNPROCESSABLE_ENTITY
+    assert db_request.response.status_code == http.HTTPStatus.UNPROCESSABLE_ENTITY
+    assert not db_request.tm.isDoomed()
     assert response == {
         "message": "Token request failed",
         "errors": [
@@ -361,6 +449,74 @@ def test_mint_token_duplicate_token(mocker, pyramid_request):
             }
         ],
     }
+
+
+def test_mint_token_pending_publisher_reified_by_another_exchange(mocker, db_request):
+    project = ProjectFactory.create()
+    pending = PendingGitHubPublisherFactory.create(project_name=project.name)
+    db_request.db.delete(pending)
+    db_request.db.flush()
+
+    claims = {"iss": "https://none"}
+    oidc_service = mocker.create_autospec(OIDCPublisherService, instance=True)
+    oidc_service.verify_jwt_signature.return_value = claims
+    oidc_service.find_publisher.side_effect = [pending, errors.ReusedTokenError()]
+
+    resp = views.mint_token(
+        oidc_service, DUMMY_GITHUB_OIDC_JWT, claims["iss"], db_request
+    )
+
+    assert db_request.response.status_code == http.HTTPStatus.UNPROCESSABLE_ENTITY
+    assert resp["errors"][0]["code"] == "invalid-reuse-token"
+    assert oidc_service.find_publisher.call_args_list == [
+        mocker.call(claims, pending=True),
+        mocker.call(claims, pending=False),
+    ]
+
+
+def test_withdrawn_pending_publisher_cannot_create_project(mocker, db_request):
+    pending = PendingGitHubPublisherFactory.create(project_name="withdrawn-project")
+    db_request.db.delete(pending)
+    db_request.db.flush()
+
+    claims = {"iss": "https://none"}
+    service = mocker.create_autospec(OIDCPublisherService, instance=True)
+    service.verify_jwt_signature.return_value = claims
+    service.find_publisher.side_effect = [pending, errors.InvalidPublisherError()]
+
+    response = views.mint_token(
+        service, DUMMY_GITHUB_OIDC_JWT, claims["iss"], db_request
+    )
+
+    assert response["errors"][0]["code"] == "invalid-publisher"
+    assert "withdrawn-project" not in views.ProjectFactory(db_request)
+    service.store_jwt_identifier.assert_not_called()
+
+
+@pytest.mark.parametrize("state", ["is_frozen", "is_active"])
+def test_pending_mint_rechecks_cached_registrant(mocker, db_request, state):
+    pending = PendingGitHubPublisherFactory.create(project_name="suspended-owner")
+    owner = pending.added_by
+    assert owner.is_active
+    assert not owner.is_frozen
+    db_request.db.execute(
+        update(User)
+        .where(User.id == owner.id)
+        .values({state: state == "is_frozen"})
+        .execution_options(synchronize_session=False)
+    )
+
+    service = mocker.create_autospec(OIDCPublisherService, instance=True)
+    service.verify_jwt_signature.return_value = {"iss": "https://none"}
+    service.find_publisher.side_effect = [pending, errors.InvalidPublisherError()]
+
+    response = views.mint_token(
+        service, DUMMY_GITHUB_OIDC_JWT, "https://none", db_request
+    )
+
+    assert response["errors"][0]["code"] == "invalid-publisher"
+    assert "suspended-owner" not in views.ProjectFactory(db_request)
+    service.store_jwt_identifier.assert_not_called()
 
 
 def test_mint_token_pending_publisher_project_already_exists(mocker, db_request):
@@ -428,6 +584,16 @@ def test_mint_token_from_oidc_pending_publisher_ok(
     assert resp["success"]
     assert resp["token"].startswith("pypi-")
 
+    clear.assert_not_called()
+    (hook,) = [
+        (callback, args, kwargs)
+        for callback, args, kwargs in db_request.tm.get().getAfterCommitHooks()
+        if callback is views._clear_registration_limits
+    ]
+    callback, args, kwargs = hook
+    callback(False, *args, **kwargs)
+    clear.assert_not_called()
+    callback(True, *args, **kwargs)
     assert clear.call_args_list == [
         mocker.call(pending_publisher.added_by.id),
         mocker.call(db_request.remote_addr),
@@ -773,7 +939,7 @@ def test_mint_token_from_oidc_pending_publisher_for_organization_not_in_good_sta
     db_request,
 ):
     user = UserFactory.create()
-    organization = OrganizationFactory.create(is_active=False)
+    organization = OrganizationFactory.create(is_active=True)
     OrganizationRoleFactory.create(
         organization=organization,
         user=user,
@@ -790,6 +956,15 @@ def test_mint_token_from_oidc_pending_publisher_for_organization_not_in_good_sta
         environment="fake",
         organization_id=organization.id,
     )
+
+    # The request loaded an active organization before its status changed.
+    db_request.db.execute(
+        update(Organization)
+        .where(Organization.id == organization.id)
+        .values(is_active=False)
+        .execution_options(synchronize_session=False)
+    )
+    assert organization.is_active
 
     db_request.body = json.dumps({"token": DUMMY_GITHUB_OIDC_JWT})
     db_request.remote_addr = "0.0.0.0"
@@ -966,6 +1141,9 @@ def test_mint_token_from_pending_trusted_publisher_invalidates_others(
         key=lambda call: call.kwargs["project_name"],
     )
 
+    clear.assert_not_called()
+    db_request.tm.commit()
+    db_request.tm.begin()
     assert clear.call_args_list == [
         mocker.call(pending_publisher.added_by.id),
         mocker.call(db_request.remote_addr),
@@ -994,9 +1172,9 @@ def test_mint_token_from_pending_trusted_publisher_invalidates_others(
 @pytest.mark.parametrize(
     ("claims_in_token", "claims_input"),
     [
-        ({"ref": "someref", "sha": "somesha"}, {"ref": "someref", "sha": "somesha"}),
+        ({"ref": "someref", "sha": "a1" * 20}, {"ref": "someref", "sha": "a1" * 20}),
         ({"ref": "someref"}, {"ref": "someref", "sha": None}),
-        ({"sha": "somesha"}, {"ref": None, "sha": "somesha"}),
+        ({"sha": "a1" * 20}, {"ref": None, "sha": "a1" * 20}),
     ],
 )
 def test_mint_token_no_pending_publisher_ok(
@@ -1083,11 +1261,11 @@ def test_mint_token_no_pending_publisher_ok(
 def test_mint_token_warn_constrain_environment(mocker, db_request):
     claims_in_token = {
         "ref": "someref",
-        "sha": "somesha",
+        "sha": "a1" * 20,
         "environment": "fakeenv",
         "iss": "https://token.actions.githubusercontent.com",
     }
-    claims_input = {"ref": "someref", "sha": "somesha"}
+    claims_input = {"ref": "someref", "sha": "a1" * 20}
     mocker.patch.object(views, "time", SimpleNamespace(time=lambda: 0))
 
     owner = UserFactory.create()
@@ -1211,7 +1389,7 @@ def test_mint_token_with_prohibited_name_fails(mocker, db_request):
             {
                 "iss": "https://token.actions.githubusercontent.com",
                 "ref": "someref",
-                "sha": "somesha",
+                "sha": "a1" * 20,
                 "workflow_ref": "org/repo/.github/workflows/parent.yml@someref",
                 "job_workflow_ref": "org2/repo2/.github/workflows/reusable.yml@v1",
             },
@@ -1222,7 +1400,7 @@ def test_mint_token_with_prohibited_name_fails(mocker, db_request):
             {
                 "iss": "https://token.actions.githubusercontent.com",
                 "ref": "someref",
-                "sha": "somesha",
+                "sha": "a1" * 20,
                 "workflow_ref": "org/repo/.github/workflows/workflow.yml@someref",
                 "job_workflow_ref": "org/repo/.github/workflows/workflow.yml@someref",
             },
@@ -1233,7 +1411,7 @@ def test_mint_token_with_prohibited_name_fails(mocker, db_request):
             {
                 "iss": "https://gitlab.com",
                 "ref": "someref",
-                "sha": "somesha",
+                "sha": "a1" * 20,
             },
             False,
             False,
@@ -1292,7 +1470,7 @@ def test_mint_token_github_reusable_workflow_metrics(
             False,
             {
                 "ref": "someref",
-                "sha": "somesha",
+                "sha": "a1" * 20,
                 "workflow_ref": "org/repo/.github/workflows/workflow.yml@someref",
                 "job_workflow_ref": "org/repo/.github/workflows/workflow.yml@someref",
             },
@@ -1302,7 +1480,7 @@ def test_mint_token_github_reusable_workflow_metrics(
             True,
             {
                 "ref": "someref",
-                "sha": "somesha",
+                "sha": "a1" * 20,
                 "workflow_ref": "org/repo/.github/workflows/parent.yml@someref",
                 "job_workflow_ref": "org2/repo2/.github/workflows/reusable.yml@v1",
             },
@@ -1393,7 +1571,9 @@ def test_burn_oidc_issued_token_invalid_macaroon(
     assert pyramid_request.response.status_code == http.HTTPStatus.ACCEPTED
     assert response == {"message": "Accepted", "errors": []}
     find_service.assert_called_once_with(IMacaroonService, context=None)
-    macaroon_service.verify_signature_only.assert_called_once_with("invalid-macaroon")
+    macaroon_service.verify_signature_only.assert_called_once_with(
+        "invalid-macaroon", for_burn=True
+    )
     pyramid_request.metrics.increment.assert_called_once_with(
         "warehouse.oidc.burn_oidc_issued_token",
         tags=["status:failure", "failure_reason:invalid_macaroon"],
@@ -1418,7 +1598,9 @@ def test_burn_oidc_issued_token_user_macaroon(
 
     assert pyramid_request.response.status_code == http.HTTPStatus.ACCEPTED
     assert response == {"message": "Accepted", "errors": []}
-    macaroon_service.verify_signature_only.assert_called_once_with("user-macaroon")
+    macaroon_service.verify_signature_only.assert_called_once_with(
+        "user-macaroon", for_burn=True
+    )
     macaroon_service.delete_macaroon.assert_not_called()
     capture_message.assert_called_once_with(
         "Tried to burn an API token corresponding to a user: 'fakeuser'"
@@ -1451,7 +1633,9 @@ def test_burn_oidc_issued_token_success(mocker, db_request, pyramid_services):
     assert db_request.response.status_code == http.HTTPStatus.ACCEPTED
     assert response == {"message": "Accepted", "errors": []}
     find_service.assert_called_once_with(IMacaroonService, context=None)
-    macaroon_service.verify_signature_only.assert_called_once_with("oidc-macaroon")
+    macaroon_service.verify_signature_only.assert_called_once_with(
+        "oidc-macaroon", for_burn=True
+    )
     macaroon_service.delete_macaroon.assert_called_once_with(str(macaroon_id))
     db_request.metrics.increment.assert_called_once_with(
         "warehouse.oidc.burn_oidc_issued_token",
@@ -1464,7 +1648,8 @@ def test_burn_oidc_issued_token_success(mocker, db_request, pyramid_services):
     assert event.additional == {}
 
 
-def test_mint_token_jti_stored_before_macaroon_creation(mocker, db_request):
+@pytest.mark.parametrize("jti_value", ["6e67b1cb-2b8d-4be5-91cb-757edb2ec970", ""])
+def test_mint_token_jti_stored_before_macaroon_creation(mocker, db_request, jti_value):
     """
     Verify that the JTI is atomically claimed before the macaroon is minted,
     so that a second request carrying the same JWT cannot also mint a token.
@@ -1474,11 +1659,10 @@ def test_mint_token_jti_stored_before_macaroon_creation(mocker, db_request):
     creation, two concurrent callers could both observe the JTI as unused,
     both mint tokens, and only the first store would succeed.
     """
-    jti_value = "6e67b1cb-2b8d-4be5-91cb-757edb2ec970"
     claims = SignedClaims(
         {
             "ref": "someref",
-            "sha": "somesha",
+            "sha": "a1" * 20,
             "iss": "https://token.actions.githubusercontent.com",
             "jti": jti_value,
             "exp": 9999999999,
@@ -1564,3 +1748,174 @@ def test_mint_token_jti_stored_before_macaroon_creation(mocker, db_request):
     )
     assert str(http.HTTPStatus.UNPROCESSABLE_ENTITY) in str(db_request.response.status)
     assert response2["errors"][0]["code"] == "invalid-reuse-token"
+    assert not db_request.tm.isDoomed()
+
+
+def test_replay_after_pending_reification_dooms_transaction(db_request):
+    publisher = GitHubPublisherFactory()
+    response = views._reused_assertion(db_request, publisher)
+    assert response["errors"][0]["code"] == "invalid-reuse-token"
+    assert db_request.tm.isDoomed()
+
+
+def test_disabled_jwt_stops_before_assertion_processing(mocker, pyramid_request):
+    mocker.patch.object(views.upload_jwt, "issuance_enabled", return_value=False)
+    decode = mocker.spy(views.jwt, "decode")
+    pyramid_request.body = json.dumps({"token": "opaque", "token_format": "jwt"})
+
+    response = views.mint_token_from_oidc(pyramid_request)
+
+    assert pyramid_request.response.status_code == http.HTTPStatus.UNPROCESSABLE_ENTITY
+    assert response["errors"][0]["code"] == "not-enabled"
+    decode.assert_not_called()
+
+
+@pytest.mark.parametrize("token_format", [None, "", "invalid"])
+def test_invalid_format_rejected_without_reflecting_input(
+    pyramid_request, token_format
+):
+    pyramid_request.body = json.dumps(
+        {"token": "private-assertion", "token_format": token_format}
+    )
+    response = views.mint_token_from_oidc(pyramid_request)
+    assert pyramid_request.response.status_code == http.HTTPStatus.UNPROCESSABLE_ENTITY
+    assert response["errors"][0]["code"] == "invalid-payload"
+    assert "private-assertion" not in str(response)
+
+
+def test_jwt_mint_records_history_after_shared_replay_check(mocker, db_request):
+    project = ProjectFactory.create()
+    publisher = GitHubPublisherFactory()
+    publisher.projects = [project]
+    oidc_service = mocker.create_autospec(OIDCPublisherService, instance=True)
+    claims = {"iss": "upstream", "jti": "assertion-id", "exp": 500}
+    oidc_service.verify_jwt_signature.return_value = claims
+    oidc_service.find_publisher.side_effect = [None, publisher, None, publisher]
+    oidc_service.store_jwt_identifier.side_effect = [True, False]
+    issue = mocker.patch.object(
+        views.upload_jwt, "issue", return_value=("signed-upload", 300)
+    )
+
+    def exchange():
+        return views.mint_token(
+            oidc_service,
+            "assertion",
+            "upstream",
+            db_request,
+            token_format=views.TokenFormat.JWT,
+        )
+
+    assert exchange() == {"success": True, "token": "signed-upload", "expires": 300}
+    assert exchange()["errors"][0]["code"] == "invalid-reuse-token"
+    issue.assert_called_once_with(db_request, publisher, claims)
+    assert [event.additional["expires"] for event in project.events] == [300]
+
+
+def test_burn_jwt_uses_body_only(mocker, pyramid_request):
+    burn = mocker.patch.object(views.upload_jwt, "burn")
+    pyramid_request.headers["Authorization"] = "Bearer another.body.token"
+    pyramid_request.body = json.dumps({"token": "body.upload.token"})
+    assert views.burn_oidc_issued_token(pyramid_request) == {
+        "message": "Accepted",
+        "errors": [],
+    }
+    assert pyramid_request.response.status_code == http.HTTPStatus.ACCEPTED
+    burn.assert_called_once_with(pyramid_request, "body.upload.token")
+
+
+def test_burn_jwt_surfaces_server_failure(mocker, pyramid_request):
+    mocker.patch.object(views.upload_jwt, "burn", side_effect=RuntimeError("database"))
+    pyramid_request.body = json.dumps({"token": "body.upload.token"})
+    with pytest.raises(RuntimeError, match="database"):
+        views.burn_oidc_issued_token(pyramid_request)
+
+
+def test_burn_rejects_duplicate_body_tokens_before_verification(
+    pyramid_request, mocker
+):
+    pyramid_request.body = r'{"token":"one.test.token","t\u006fken":"two.test.token"}'
+    burn = mocker.patch.object(views.upload_jwt, "burn")
+
+    result = views.burn_oidc_issued_token(pyramid_request)
+
+    assert pyramid_request.response.status_int == 202
+    assert result == {"message": "Accepted", "errors": []}
+    burn.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "body", [b'{"token":"private-marker"!', b'{"token":"private-marker\xff"}']
+)
+def test_mint_rejects_unreadable_request_document(db_request, body):
+    db_request.body = body
+
+    result = views.mint_token_from_oidc(db_request)
+
+    assert db_request.response.status_code == http.HTTPStatus.UNPROCESSABLE_ENTITY
+    assert result["errors"] == [
+        {"code": "invalid-payload", "description": "Invalid token request"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "non-ascii-\u00e9",
+        "not-a-compact-jwt",
+        "e30.e30.e30.e30",
+        "W10.e30.",
+        "e30.ew.",
+        "ew.e30.",
+    ],
+)
+def test_malformed_provider_document_is_rejected(token):
+    assert views._unverified_issuer(token) is None
+
+
+def test_json_syntax_preserves_escaped_surrogates():
+    # Both a literal backslash-u sequence and a JSON escape are legitimate.
+    body = b'{"escaped":"\\ud800","literal":"\\\\ud800"}'
+    views.check_json_syntax(body)
+    views.check_json_syntax(body.decode("ascii"))
+    assert json.loads(body) == {"escaped": chr(0xD800), "literal": r"\ud800"}
+
+
+@pytest.mark.parametrize(
+    "encoding", ["utf-8-sig", "utf-16", "utf-16-be", "utf-32", "utf-32-be"]
+)
+def test_provider_documents_follow_json_encoding_detection(encoding):
+    text = '{"extension":"\ufffd\ud800"}'
+    encoded = text.encode(encoding, errors="surrogatepass")
+    assert json.loads(views._provider_document(encoded)) == json.loads(encoded)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b'{"x":"\xff"}',
+        '{"x":"private"}'.encode("utf-16")[:-1],
+        '{"x":"private"}'.encode("utf-32")[:-1],
+        b"\x00\x00\xfe\xff\x00\x11\x00\x00",
+    ],
+)
+def test_invalid_provider_octets_have_a_bounded_error(data):
+    with pytest.raises(ValueError, match="Invalid provider JSON encoding") as caught:
+        views._provider_document(data)
+    assert caught.value.__context__ is None
+
+
+def test_strict_documents_reject_nonfinite_values():
+    with pytest.raises(ValueError, match="Invalid credential JSON"):
+        views.check_json_syntax(b'{"exp": NaN}')
+
+
+def test_provider_preflight_accepts_deep_opaque_metadata():
+    document = "[" * 240 + '{"extension": NaN}' + "]" * 240
+    assert views._provider_document(document.encode()) == document
+
+
+def test_credential_syntax_prevents_document_bearing_decode_errors():
+    with pytest.raises(ValueError, match="Invalid credential encoding"):
+        views.check_json_syntax(b'{"key":"\xff"}')
+    with pytest.raises(ValueError, match="Invalid credential JSON"):
+        views.check_json_syntax('{"key":secret}')

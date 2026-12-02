@@ -1,21 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import http
+import json
+import re
 import time
 
 from datetime import datetime
-from typing import TypedDict, cast
+from enum import StrEnum
+from typing import Literal, TypedDict, cast
 
 import jwt
 import sentry_sdk
 
-from pydantic import BaseModel, StrictStr, ValidationError
 from pyramid.httpexceptions import HTTPException, HTTPForbidden
 from pyramid.request import Request
 from pyramid.view import view_config
 from sqlalchemy import select
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
+from warehouse.accounts.models import User
 from warehouse.email import (
     send_environment_ignored_in_trusted_publisher_email,
     send_pending_trusted_publisher_reified_email,
@@ -26,6 +29,7 @@ from warehouse.macaroons.interfaces import IMacaroonService
 from warehouse.macaroons.models import Macaroon
 from warehouse.macaroons.services import DatabaseMacaroonService
 from warehouse.metrics.interfaces import IMetricsService
+from warehouse.oidc import upload_jwt
 from warehouse.oidc.errors import InvalidPublisherError, ReusedTokenError
 from warehouse.oidc.interfaces import IOIDCPublisherService, SignedClaims
 from warehouse.oidc.models import GitHubPublisher, OIDCPublisher, PendingOIDCPublisher
@@ -36,9 +40,15 @@ from warehouse.oidc.utils import (
     OIDC_ISSUER_SERVICE_NAMES,
     lookup_custom_issuer_type,
 )
+from warehouse.organizations.models import (
+    Organization,
+    OrganizationRole,
+    OrganizationRoleType,
+)
 from warehouse.packaging.interfaces import IProjectService
 from warehouse.packaging.models import Project, ProjectFactory
 from warehouse.rate_limiting.interfaces import IRateLimiter, RateLimiterException
+from warehouse.utils.json import check_json_syntax
 
 
 class Error(TypedDict):
@@ -49,7 +59,7 @@ class Error(TypedDict):
 class JsonResponse(TypedDict, total=False):
     message: str | None
     errors: list[Error] | None
-    token: StrictStr | None
+    token: str | None
     # This value is used to communicate the minted token's expiration
     # time to the user. It is not used to determine the expiration,
     # changing this field does not change the token's expiration time.
@@ -57,8 +67,31 @@ class JsonResponse(TypedDict, total=False):
     success: bool | None
 
 
-class TokenPayload(BaseModel):
-    token: StrictStr
+class TokenFormat(StrEnum):
+    MACAROON = "macaroon"
+    JWT = "jwt"
+
+
+def _request_members(pairs):
+    # A repeated credential field is ambiguous, even if its values agree.
+    fields = {}
+    for name, value in pairs:
+        fields[name] = None if name in fields else value
+    return fields
+
+
+def _credential_fields(request):
+    body = request.body
+    try:
+        check_json_syntax(body)
+        if isinstance(body, bytes):
+            body = body.decode("utf-8")
+        fields = json.loads(body, object_pairs_hook=_request_members)
+    except ValueError, RecursionError:
+        return None
+    if isinstance(fields, dict) and isinstance(fields.get("token"), str):
+        return fields
+    return None
 
 
 def _ratelimiters(request: Request) -> dict[str, IRateLimiter]:
@@ -72,6 +105,12 @@ def _ratelimiters(request: Request) -> dict[str, IRateLimiter]:
     }
 
 
+def _clear_registration_limits(success, ratelimiters, user_id, remote_addr):
+    if success:
+        ratelimiters["user.oidc"].clear(user_id)
+        ratelimiters["ip.oidc"].clear(remote_addr)
+
+
 def _invalid(errors: list[Error], request: Request) -> JsonResponse:
     request.response.status = http.HTTPStatus.UNPROCESSABLE_ENTITY
 
@@ -79,6 +118,23 @@ def _invalid(errors: list[Error], request: Request) -> JsonResponse:
         "message": "Token request failed",
         "errors": errors,
     }
+
+
+def _reused_assertion(
+    request: Request, reified_publisher: OIDCPublisher | None
+) -> JsonResponse:
+    # A concurrent replay can lose the Redis claim after reifying a publisher.
+    if reified_publisher is not None:
+        request.tm.doom()
+    return _invalid(
+        errors=[
+            {
+                "code": "invalid-reuse-token",
+                "description": "invalid token: already used",
+            }
+        ],
+        request=request,
+    )
 
 
 def _accepted(request: Request) -> JsonResponse:
@@ -117,35 +173,31 @@ def oidc_audience(request: Request):
     require_csrf=False,
 )
 def mint_token_from_oidc(request: Request):
-    try:
-        payload = TokenPayload.model_validate_json(request.body)
-        unverified_jwt = payload.token
-    except ValidationError as exc:
+    fields = _credential_fields(request)
+    if fields is None or fields.get("token_format", TokenFormat.MACAROON) not in (
+        TokenFormat.MACAROON,
+        TokenFormat.JWT,
+    ):
         return _invalid(
-            errors=[{"code": "invalid-payload", "description": str(exc)}],
+            errors=[
+                {"code": "invalid-payload", "description": "Invalid token request"}
+            ],
+            request=request,
+        )
+    token_format = TokenFormat(fields.get("token_format", TokenFormat.MACAROON))
+    unverified_jwt = fields["token"]
+
+    # Check before provider verification, pending reification and the replay claim.
+    if token_format == TokenFormat.JWT and not upload_jwt.issuance_enabled(request):
+        return _invalid(
+            errors=[{"code": "not-enabled", "description": "JWT issuance is disabled"}],
             request=request,
         )
 
-    # We currently have an **unverified** JWT. To verify it, we need to
-    # know which OIDC service's keyring to check it against.
-    # To do this, we gingerly peek into the unverified claims and
-    # use the `iss` to key into the right `OIDCPublisherService`.
-    try:
-        unverified_claims = jwt.decode(
-            unverified_jwt, options={"verify_signature": False}
-        )
-        unverified_issuer: str = unverified_claims["iss"]
-    except Exception as e:  # noqa: BLE001
+    unverified_issuer = _unverified_issuer(unverified_jwt)
+    if unverified_issuer is None:
         metrics = request.find_service(IMetricsService, context=None)
         metrics.increment("warehouse.oidc.mint_token_from_oidc.malformed_jwt")
-
-        # We expect only PyJWTError and KeyError; anything else indicates
-        # an abstraction leak in jwt that we'll log for upstream reporting.
-        if not isinstance(e, (jwt.PyJWTError, KeyError)):
-            with sentry_sdk.new_scope() as scope:
-                scope.fingerprint = [e]
-                sentry_sdk.capture_message(f"jwt.decode raised generic error: {e}")
-
         return _invalid(
             errors=[{"code": "invalid-payload", "description": "malformed JWT"}],
             request=request,
@@ -160,7 +212,6 @@ def mint_token_from_oidc(request: Request):
     if not service_name:
         request.metrics.increment(
             "warehouse.oidc.mint_token_from_oidc.unknown_issuer",
-            tags=[f"issuer_url:{unverified_issuer}"],
         )
         return _invalid(
             errors=[
@@ -187,7 +238,123 @@ def mint_token_from_oidc(request: Request):
         IOIDCPublisherService, name=service_name
     )
 
-    return mint_token(oidc_service, unverified_jwt, unverified_issuer, request)
+    return mint_token(
+        oidc_service,
+        unverified_jwt,
+        unverified_issuer,
+        request,
+        token_format=token_format,
+    )
+
+
+# Match the decimal-string inputs accepted by int(). Python ignores Unicode
+# whitespace around an integer except the four ASCII information separators.
+_INTEGER_SPACE = r"[^\S\x1c-\x1f]*"
+_INTEGER_TEXT = re.compile(rf"{_INTEGER_SPACE}[+-]?\d+(?:_\d+)*{_INTEGER_SPACE}")
+
+
+def _provider_document(data: bytes) -> str:
+    """Preflight the encoding that json.loads uses for the signed document."""
+    encoding = json.detect_encoding(data)
+    text = data.decode(encoding, errors="replace")
+    if "\ufffd" in text:
+        # json.loads permits isolated surrogate code units. A strict decoder
+        # would reject them and its exception would retain the entire document.
+        if encoding.startswith("utf-16"):
+            valid = len(data) % 2 == 0
+        elif encoding.startswith("utf-32"):
+            big_endian = encoding.endswith("be") or data.startswith(b"\x00\x00\xfe\xff")
+            order: Literal["big", "little"] = "big" if big_endian else "little"
+            valid = len(data) % 4 == 0 and all(
+                int.from_bytes(data[i : i + 4], order) <= 0x10FFFF
+                for i in range(0, len(data), 4)
+            )
+        else:
+            # All other invalid UTF-8 octets must remain visible to this check.
+            shadow = re.sub(rb"\xed[\xa0-\xbf][\x80-\xbf]", b"?", data)
+            valid = shadow.decode(encoding, "replace") == shadow.decode(
+                encoding, "ignore"
+            )
+        if not valid:
+            raise ValueError("Invalid provider JSON encoding")
+        text = data.decode(encoding, errors="surrogatepass")
+    return check_json_syntax(text, allow_nonfinite=True)
+
+
+def _unverified_issuer(token: str) -> str | None:
+    """Select a provider for verification without propagating parser diagnostics."""
+    if not token.isascii():
+        return None
+    try:
+        first = token.find(".")
+        last = token.rfind(".")
+        if first <= 0 or first == last:
+            return None
+        protected = json.loads(
+            _provider_document(jwt.utils.base64url_decode(token[:first]))
+        )
+        # Mint has no detached payload. Reject it before decoding or parsing
+        # the unused payload segment, just as PyJWT does for a detached JWS.
+        if not isinstance(protected, dict) or protected.get("b64") is False:
+            return None
+        # PyJWT quotes unsupported critical names in errors. Only b64 is
+        # supported. Leave its presence and all other checks to PyJWT.
+        critical = protected.get("crit")
+        if isinstance(critical, list) and any(name != "b64" for name in critical):
+            return None
+        if token.find(".", first + 1) != last:
+            return None
+        _provider_document(jwt.utils.base64url_decode(token[first + 1 : last]))
+    except ValueError, RecursionError:
+        return None
+    try:
+        claims = jwt.decode(token, options={"verify_signature": False})
+        issuer = claims["iss"]
+        # PyJWT converts these fields with int(). A conversion error quotes
+        # rejected text, which can itself be a credential. Time and signature
+        # verification still use the original assertion in the provider service.
+        for name in ("iat", "nbf", "exp"):
+            value = claims.get(name)
+            if isinstance(value, str) and not _INTEGER_TEXT.fullmatch(value):
+                return None
+    except jwt.PyJWTError, KeyError:
+        return None
+    except Exception as exc:  # noqa: BLE001
+        error_type = type(exc).__name__
+    else:
+        # PostgreSQL text cannot contain a NUL or an unpaired surrogate.
+        if isinstance(issuer, str) and not re.search(r"[\x00\ud800-\udfff]", issuer):
+            return issuer
+        return None
+
+    # Report outside the handler: parser exceptions can retain the whole token.
+    with sentry_sdk.new_scope() as scope:
+        scope.fingerprint = ["oidc.jwt.decode", error_type]
+        sentry_sdk.capture_message("Unexpected JWT decoding error")
+    return None
+
+
+def _pending_organization_access(request, publisher):
+    if publisher.organization_id is None:
+        return None, False
+
+    # Role, issuer allowlist and billing state must describe the same commit.
+    is_owner = Organization.roles.any(
+        (OrganizationRole.user_id == publisher.added_by_id)
+        & (OrganizationRole.role_name == OrganizationRoleType.Owner)
+    )
+    query = (
+        select(Organization, is_owner)
+        .where(Organization.id == publisher.organization_id)
+        .options(
+            joinedload(Organization.manual_activation),
+            joinedload(Organization.subscriptions),
+        )
+        .execution_options(populate_existing=True)
+    )
+    if isinstance(publisher, PendingGitLabPublisher):
+        query = query.options(joinedload(Organization.oidc_issuers))
+    return request.db.execute(query).unique().one()
 
 
 def mint_token(
@@ -195,6 +362,8 @@ def mint_token(
     unverified_jwt: str,
     unverified_issuer: str,
     request: Request,
+    *,
+    token_format: TokenFormat = TokenFormat.MACAROON,
 ) -> JsonResponse:
     claims = oidc_service.verify_jwt_signature(unverified_jwt, unverified_issuer)
     if not claims:
@@ -206,15 +375,29 @@ def mint_token(
         )
 
     # First, try to find a pending publisher.
+    reified_publisher = None
     try:
         pending_publisher = oidc_service.find_publisher(claims, pending=True)
         factory = ProjectFactory(request)
 
-        if (
-            isinstance(pending_publisher, PendingOIDCPublisher)
-            and not pending_publisher.added_by.is_frozen
-            and pending_publisher.added_by.is_active
-        ):
+        if isinstance(pending_publisher, PendingOIDCPublisher):
+            # A pending match may have been withdrawn or reified after lookup.
+            # Lock the concrete row, which the ORM deletes before its base row.
+            # Also lock the registrant so a cached account cannot authorize
+            # reification after a committed freeze or deactivation.
+            pending_table = pending_publisher.__table__
+            pending_id = request.db.scalar(
+                select(pending_table.c.id)
+                .join(User, User.id == pending_publisher.added_by_id)
+                .where(
+                    pending_table.c.id == pending_publisher.id,
+                    User.is_active,
+                    ~User.is_frozen,
+                )
+                .with_for_update()
+            )
+            if pending_id is None:
+                raise InvalidPublisherError
             # If the project already exists, this pending publisher is no longer
             # valid and needs to be removed.
             # NOTE: This is mostly a sanity check, since we dispose of invalidated
@@ -231,15 +414,15 @@ def mint_token(
                     request=request,
                 )
 
-            if pending_publisher.pypi_organization is not None and (
-                pending_publisher.added_by
-                not in pending_publisher.pypi_organization.owners
+            organization, is_owner = _pending_organization_access(
+                request, pending_publisher
+            )
+            if organization is not None and (
+                not is_owner
                 or (
                     isinstance(pending_publisher, PendingGitLabPublisher)
                     and pending_publisher.issuer_url
-                    not in pending_publisher.get_available_issuer_urls(
-                        pending_publisher.pypi_organization
-                    )
+                    not in pending_publisher.get_available_issuer_urls(organization)
                 )
             ):
                 additional = {
@@ -251,7 +434,7 @@ def mint_token(
                     "submitted_by": "OpenID created token",
                     "redact_ip": True,
                 }
-                pending_publisher.pypi_organization.record_event(
+                organization.record_event(
                     tag=EventTag.Organization.PendingOIDCPublisherRemoved,
                     request=request,
                     additional=additional.copy(),
@@ -275,10 +458,7 @@ def mint_token(
                     request=request,
                 )
 
-            if (
-                pending_publisher.pypi_organization is not None
-                and not pending_publisher.pypi_organization.is_in_good_standing()
-            ):
+            if organization is not None and not organization.is_in_good_standing():
                 return _invalid(
                     errors=[
                         {
@@ -354,9 +534,17 @@ def mint_token(
 
             # Successfully converting a pending publisher into a normal publisher
             # is a positive signal, so we reset the associated ratelimits.
-            ratelimiters = _ratelimiters(request)
-            ratelimiters["user.oidc"].clear(pending_publisher.added_by.id)
-            ratelimiters["ip.oidc"].clear(request.remote_addr)
+            # A failed signing operation or commit can still roll back reification.
+            request.tm.get().addAfterCommitHook(
+                _clear_registration_limits,
+                args=(
+                    _ratelimiters(request),
+                    pending_publisher.added_by.id,
+                    request.remote_addr,
+                ),
+            )
+    except ReusedTokenError:
+        return _reused_assertion(request, reified_publisher)
     except InvalidPublisherError:
         # If the claim set isn't valid for a pending publisher, it's OK, we
         # will try finding a regular publisher
@@ -370,15 +558,7 @@ def mint_token(
         # NOTE: assert to persuade mypy of the correct type here.
         assert isinstance(publisher, OIDCPublisher)
     except ReusedTokenError:
-        return _invalid(
-            errors=[
-                {
-                    "code": "invalid-reuse-token",
-                    "description": "invalid token: already used",
-                }
-            ],
-            request=request,
-        )
+        return _reused_assertion(request, reified_publisher)
     except InvalidPublisherError as e:
         return _invalid(
             errors=[
@@ -390,47 +570,40 @@ def mint_token(
             request=request,
         )
 
-    # Atomically claim the JTI before minting a macaroon. The SET NX ensures
+    # Atomically claim the JTI before minting either token format. The SET NX ensures
     # that only one request can proceed for a given JTI.
     # Of note, exp is coming from a verified JWT here, so we don't validate it.
-    if jwt_identifier := claims.get("jti"):
+    if (jwt_identifier := claims.get("jti")) is not None:
         expiration = cast(int, claims.get("exp"))
         if not oidc_service.store_jwt_identifier(jwt_identifier, expiration):
-            return _invalid(
-                errors=[
-                    {
-                        "code": "invalid-reuse-token",
-                        "description": "invalid token: already used",
-                    }
-                ],
-                request=request,
-            )
+            return _reused_assertion(request, reified_publisher)
 
-    # At this point, we've verified that the given JWT is valid for the given
-    # project. All we need to do is mint a new token.
-    # NOTE: For OIDC-minted API tokens, the Macaroon's description string
-    # is purely an implementation detail and is not displayed to the user.
-    macaroon_service: DatabaseMacaroonService = request.find_service(
-        IMacaroonService, context=None
-    )
-    not_before = int(time.time())
-    expires_at = not_before + 900
-    serialized, _dm = macaroon_service.create_macaroon(
-        request.domain,
-        (
-            f"OpenID token: {publisher!s} "
-            f"({datetime.fromtimestamp(not_before).isoformat()})"
-        ),
-        [
-            caveats.OIDCPublisher(
-                oidc_publisher_id=str(publisher.id),
+    if token_format == TokenFormat.JWT:
+        serialized, expires_at = upload_jwt.issue(request, publisher, claims)
+    else:
+        # NOTE: For OIDC-minted API tokens, the Macaroon's description string
+        # is purely an implementation detail and is not displayed to the user.
+        macaroon_service: DatabaseMacaroonService = request.find_service(
+            IMacaroonService, context=None
+        )
+        not_before = int(time.time())
+        expires_at = not_before + 900
+        serialized, _dm = macaroon_service.create_macaroon(
+            request.domain,
+            (
+                f"OpenID token: {publisher!s} "
+                f"({datetime.fromtimestamp(not_before).isoformat()})"
             ),
-            caveats.ProjectID(project_ids=[str(p.id) for p in publisher.projects]),
-            caveats.Expiration(expires_at=expires_at, not_before=not_before),
-        ],
-        oidc_publisher_id=str(publisher.id),
-        additional={"oidc": publisher.stored_claims(claims)},
-    )
+            [
+                caveats.OIDCPublisher(
+                    oidc_publisher_id=str(publisher.id),
+                ),
+                caveats.ProjectID(project_ids=[str(p.id) for p in publisher.projects]),
+                caveats.Expiration(expires_at=expires_at, not_before=not_before),
+            ],
+            oidc_publisher_id=str(publisher.id),
+            additional={"oidc": publisher.stored_claims(claims)},
+        )
 
     # Loading `publisher.projects` back-populates `Project.oidc_publishers`,
     # which marks each project as dirty. At flush time, the cache-purge
@@ -524,10 +697,6 @@ def should_send_environment_warning_email(
     return publisher.environment == "" and claims_env is not None and claims_env != ""
 
 
-class BurnPayload(BaseModel):
-    token: StrictStr
-
-
 @view_config(
     route_name="oidc.burn_token",
     require_methods=["POST"],
@@ -542,18 +711,20 @@ def burn_oidc_issued_token(request: Request):
     Downstream integrators can call this endpoint to expedite the invalidation of a
     Trusted Publishing-issued token.
 
-    Unlike our other Trusted Publishing APIs, this API only ever returns an
-    HTTP Accepted (indicating receipt, but not communicating the outcome).
+    HTTP Accepted acknowledges receipt. A service failure propagates to the caller.
     """
 
-    try:
-        payload = BurnPayload.model_validate_json(request.body)
-        unverified_macaroon = payload.token
-    except ValidationError:
+    fields = _credential_fields(request)
+    if fields is None:
         request.metrics.increment(
             "warehouse.oidc.burn_oidc_issued_token",
             tags=["status:failure", "failure_reason:invalid_payload"],
         )
+        return _accepted(request=request)
+    token = fields["token"]
+
+    if token.count(".") == 2:
+        upload_jwt.burn(request, token)
         return _accepted(request=request)
 
     macaroon_service: DatabaseMacaroonService = request.find_service(
@@ -567,7 +738,9 @@ def burn_oidc_issued_token(request: Request):
         # from spoofing a macaroon if they know just the UUID) and we check that the
         # macaroon corresponds to an OIDC publisher below (since we don't allow burning
         # of macaroons from non-OIDC principals).
-        macaroon: Macaroon = macaroon_service.verify_signature_only(unverified_macaroon)
+        macaroon: Macaroon = macaroon_service.verify_signature_only(
+            token, for_burn=True
+        )
     except InvalidMacaroonError:
         request.metrics.increment(
             "warehouse.oidc.burn_oidc_issued_token",

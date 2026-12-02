@@ -10,6 +10,7 @@ import pytest
 
 from pyramid import renderers
 from pyramid.authorization import ACLHelper, Authenticated
+from pyramid.exceptions import ConfigurationError
 from pyramid.tweens import EXCVIEW
 
 from warehouse import config
@@ -780,3 +781,23 @@ def test_root_factory_permissions(principal, allowed, permission):
         allowed = allowed | account_permissions
     result = ACLHelper().permits(config.RootFactory(None), principals, permission)
     assert bool(result) == (permission in allowed)
+
+
+def test_invalid_jwt_keyring_syntax_discards_input():
+    with pytest.raises(ConfigurationError, match="Invalid JSON") as error:
+        config._parse_jwt_verification_keys('{"retiring":"private marker",}')
+    assert error.value.__context__ is None
+
+
+def test_duplicate_jwt_verification_key_id(monkeypatch):
+    monkeypatch.setenv(
+        "JWT_VERIFICATION_KEYS", r'{"current":"first","\u0063urrent":"second"}'
+    )
+    with pytest.raises(ConfigurationError, match="Duplicate key ID"):
+        config.configure()
+
+
+def test_distinct_rotation_ids_are_preserved():
+    assert config._parse_jwt_verification_keys(
+        r'{"old":"previous","\u006eew":"current"}'
+    ) == {"old": "previous", "new": "current"}

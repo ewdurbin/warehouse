@@ -24,7 +24,7 @@ class IMacaroonService(Interface):
         Raises InvalidMacaroonError if the macaroon is not valid.
         """
 
-    def verify_signature_only(raw_macaroon):
+    def verify_signature_only(raw_macaroon, *, for_burn=False):
         """
         Returns a macaroon model from the DB if the given raw (serialized)
         macaroon exists and has a valid signature.

@@ -48,6 +48,13 @@ class TestSentryBeforeSend:
         assert sentry.before_send(event, hint) is event
 
 
+def test_sampled_credential_transaction_is_suppressed():
+    event = {"type": "transaction", "transaction": "oidc.mint_token"}
+    assert sentry.before_send(event, {}) is None
+    event["transaction"] = "index"
+    assert sentry.before_send(event, {}) is event
+
+
 def test_includeme(pyramid_config, mocker):
     init_obj = mocker.patch.object(sentry_sdk, "init", return_value="1")
     pyramid_obj = mocker.patch("warehouse.sentry.PyramidIntegration", return_value="2")
@@ -73,6 +80,7 @@ def test_includeme(pyramid_config, mocker):
         release="rand3rfgkn3424",
         transport="proxy_transport",
         before_send=sentry.before_send,
+        before_send_transaction=sentry.before_send,
         attach_stacktrace=True,
         integrations=["2", "3", "4", "5"],
     )
@@ -84,3 +92,38 @@ def test_includeme(pyramid_config, mocker):
     add_request_method.assert_called_once_with(
         sentry._sentry, name="sentry", reify=True
     )
+
+
+def test_mint_breadcrumb_preserves_operation_without_replay_key():
+    redis = {
+        "category": "redis",
+        "message": "EXISTS private-key",
+        "data": {"redis.command": "EXISTS", "redis.key": "private-key"},
+    }
+    view = {"category": "pyramid", "message": "oidc.mint_token"}
+    event = {
+        "transaction": "oidc.mint_token",
+        "breadcrumbs": {"values": [view, redis]},
+    }
+
+    reported = sentry.before_send(event, {})
+    assert reported["breadcrumbs"]["values"] == [
+        view,
+        {"category": "redis", "message": "EXISTS"},
+    ]
+
+
+def test_invalid_proxy_warning_retains_only_diagnostic_fields():
+    warning = {
+        "logger": "warehouse.utils.wsgi",
+        "message": "Invalid Proxy Token",
+        "level": "warning",
+        "event_id": "01" * 16,
+    }
+    event = dict(
+        warning,
+        request={"headers": {"Warehouse-Token": "test-value"}},
+        threads={"values": []},
+        contexts={"ProxyFixer": {"token": "test-value"}},
+    )
+    assert sentry.before_send(event, {}) == warning

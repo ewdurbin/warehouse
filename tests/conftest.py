@@ -874,9 +874,6 @@ class _MockRedis:
         del self.cache[key]
         self.ttls.pop(key, None)
 
-    def execute(self):
-        pass
-
     def exists(self, key):
         return key in self.cache
 
@@ -903,8 +900,24 @@ class _MockRedis:
     def get(self, key):
         return self.cache.get(key)
 
-    def pipeline(self):
-        return self
+    def execute(self):
+        pass
+
+    def pipeline(self, *, transaction=True):
+        if transaction:
+            return self
+        commands = mock.Mock(spec=self)
+
+        def execute(*, raise_on_error):
+            assert raise_on_error is False
+            queued = list(commands.method_calls)
+            commands.reset_mock()
+            return [
+                getattr(self, name)(*args, **kwargs) for name, args, kwargs in queued
+            ]
+
+        commands.execute = execute
+        return commands
 
     def register_script(self, script):
         return script  # pragma: no cover
@@ -914,17 +927,19 @@ class _MockRedis:
         return [key for key in self.cache if re.search(search, key)]
 
     def set(self, key, value=None, *_args, **_kwargs):
+        previous = self.cache.get(key)
+        get = _kwargs.get("get", False)
         if _kwargs.get("nx", False) and key in self.cache:
-            return None
+            return previous if get else None
         # codespell:ignore-begin 'exat'
         # Real Redis immediately evicts a key when exat is in the past.
         exat = _kwargs.get("exat")
         if exat is not None and exat <= time.time():
             self.cache.pop(key, None)
-            return True
+            return previous if get else True
         # codespell:ignore-end
         self.cache[key] = value
-        return True
+        return previous if get else True
 
     def setex(self, key, value, _seconds):
         self.cache[key] = value

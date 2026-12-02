@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import base64
-
 from pyramid.authorization import ACLHelper
 from pyramid.interfaces import ISecurityPolicy
 from pyramid.request import RequestLocalCache
@@ -14,10 +12,11 @@ from warehouse.errors import WarehouseDenied
 from warehouse.macaroons import InvalidMacaroonError
 from warehouse.macaroons.interfaces import IMacaroonService
 from warehouse.metrics.interfaces import IMetricsService
-from warehouse.oidc.utils import PublisherTokenContext
+from warehouse.oidc.utils import PublisherTokenContext, UploadIdentity
 from warehouse.predicates import auth_methods_for_route
 from warehouse.utils.security_policy import (
     AuthenticationMethod,
+    decode_basic_credentials,
     permission_allowed_by_authentication_method,
     principals_for,
 )
@@ -32,17 +31,13 @@ def _extract_basic_macaroon(auth):
     valid macaroon, or the candidate (not yet verified) macaroon
     in a serialized form.
     """
-    try:
-        authorization = base64.b64decode(auth).decode()
-        auth_method, _, auth = authorization.partition(":")
-    except ValueError:
+    credentials = decode_basic_credentials(auth, validate=True)
+    if credentials is None or credentials[0] != b"__token__":
         return None
-
-    if auth_method != "__token__":
-        return None
-
-    # Strip leading/trailing whitespace characters from the macaroon
-    return auth.strip()
+    # Preserve Unicode whitespace around a valid ASCII macaroon. Invalid UTF-8
+    # must deny without a codec exception retaining the entire password buffer.
+    token = credentials[1].decode("utf-8", errors="replace").strip()
+    return token if token.isascii() else None
 
 
 @RequestLocalCache()
@@ -56,7 +51,7 @@ def _extract_http_macaroon(request):
     the auth-method metric should count each request once.
     """
     authorization = request.headers.get("Authorization")
-    if not authorization:
+    if not authorization or "," in authorization:
         return None
 
     try:
@@ -67,7 +62,8 @@ def _extract_http_macaroon(request):
     auth_method = auth_method.lower()
 
     metrics = request.find_service(IMetricsService, context=None)
-    metrics.increment("warehouse.macaroon.auth_method", tags=[f"method:{auth_method}"])
+    label = auth_method if auth_method in {"basic", "token", "bearer"} else "other"
+    metrics.increment("warehouse.macaroon.auth_method", tags=[f"method:{label}"])
 
     if auth_method == "basic":
         return _extract_basic_macaroon(auth)
@@ -92,6 +88,14 @@ class MacaroonSecurityPolicy:
         # A route must be matched
         if not request.matched_route:
             return None
+
+        # A compact Bearer credential goes through the Warehouse upload profile.
+        # Never retry a failed JWT as another kind of credential.
+        scheme, _, credential = request.headers.get("Authorization", "").partition(" ")
+        if scheme.lower() == "bearer" and credential.count(".") == 2:
+            from warehouse.oidc import upload_jwt  # noqa: PLC0415
+
+            return upload_jwt.identity(request, credential.lstrip(" "))
 
         # Honor explicit auth_methods declarations on the route.
         allowed = auth_methods_for_route(request.matched_route)
@@ -145,6 +149,11 @@ class MacaroonSecurityPolicy:
         raise NotImplementedError
 
     def permits(self, request, context, permission):
+        if isinstance(request.identity, UploadIdentity):
+            from warehouse.oidc import upload_jwt  # noqa: PLC0415
+
+            return upload_jwt.permits(request, context, permission)
+
         # Cached from ``identity``, so this is the same token that produced the
         # identity we are now authorizing.
         macaroon = _extract_http_macaroon(request)

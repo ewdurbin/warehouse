@@ -11,6 +11,7 @@ import venusian
 import zope.sqlalchemy  # pyright: ignore[reportMissingImports]
 
 from sqlalchemy import event
+from sqlalchemy.engine.interfaces import ExecuteStyle
 from sqlalchemy.exc import DBAPIError, OperationalError
 
 from warehouse import db
@@ -21,6 +22,7 @@ from warehouse.db import (
     ModelBase,
     _configure_alembic,
     _create_session,
+    execute_credential_statement,
     includeme,
     unwrap_dbapi_exceptions,
 )
@@ -217,6 +219,57 @@ def test_unwrap_dbapi_exceptions():
         unwrap_dbapi_exceptions(context)
 
     assert e.value is original_exception
+
+
+@pytest.mark.parametrize(
+    ("is_insert", "options", "info", "publisher", "handled"),
+    [
+        (False, {}, {}, None, False),
+        (False, {"redact_parameters": True}, {}, None, True),
+        (True, {}, {}, None, False),
+        (True, {}, {"redact_insert_parameters": True}, None, True),
+        (True, {}, {"redact_publisher_insert": True}, None, False),
+        (True, {}, {"redact_publisher_insert": True}, "publisher", True),
+    ],
+)
+@pytest.mark.parametrize("many", [False, True])
+def test_credential_driver_boundary(
+    mocker, is_insert, options, info, publisher, handled, many
+):
+    context = mocker.Mock(
+        execution_options=options,
+        isinsert=is_insert,
+        compiled_parameters=[{"oidc_publisher_id": publisher}],
+        execute_style=ExecuteStyle.EXECUTEMANY if many else ExecuteStyle.EXECUTE,
+    )
+    context.compiled.statement.table.info = info
+    driver = context.dialect.do_executemany if many else context.dialect.do_execute
+    row = {"field": "sentinel"}
+    parameters = [row] if many else row
+    cursor = mocker.Mock()
+    assert execute_credential_statement(cursor, "sql", parameters, context) is handled
+    assert row
+    if handled:
+        driver.assert_called_once_with(cursor, "sql", parameters, context)
+        failure = psycopg.OperationalError()
+        driver.side_effect = failure
+        with pytest.raises(psycopg.OperationalError) as captured:
+            execute_credential_statement(cursor, "sql", parameters, context)
+        assert captured.value is failure
+        assert not row
+    else:
+        driver.assert_not_called()
+
+
+def test_credential_driver_empty_positional_parameters(mocker):
+    context = mocker.Mock(
+        execution_options={"redact_parameters": True},
+        isinsert=False,
+        execute_style=ExecuteStyle.EXECUTE,
+    )
+    context.dialect.do_execute.side_effect = psycopg.OperationalError()
+    with pytest.raises(psycopg.OperationalError):
+        execute_credential_statement(mocker.Mock(), "sql", (), context)
 
 
 def test_unwrap_dbapi_exceptions_no_op():

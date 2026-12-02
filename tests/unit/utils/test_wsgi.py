@@ -33,19 +33,17 @@ class TestProxyFixer:
         assert resp is response
         app.assert_called_once_with({}, start_response)
 
-    def test_token_mismatch_sends_sentry(self, mocker):
+    @pytest.mark.parametrize("header", ["NOPE", "", "non-ascii-\xe9"])
+    def test_token_mismatch_sends_sentry(self, mocker, header):
         """In the event someone submits the WAREHOUSE_TOKEN header with an
         incorrect value, we send a Sentry.
         """
-        mock_set_context = mocker.patch.object(sentry_sdk, "set_context", autospec=True)
-        mock_capture_message = mocker.patch.object(
-            sentry_sdk, "capture_message", autospec=True
-        )
+        report = mocker.patch.object(sentry_sdk, "capture_event", autospec=True)
 
         response = mocker.sentinel.response
         app = mocker.Mock(return_value=response)
 
-        environ = {"HTTP_WAREHOUSE_TOKEN": "NOPE"}
+        environ = {"HTTP_WAREHOUSE_TOKEN": header}
         start_response = mocker.sentinel.start_response
 
         resp = wsgi.ProxyFixer(app, token="1234", ip_salt="pepa")(
@@ -54,9 +52,12 @@ class TestProxyFixer:
 
         assert resp is response
         app.assert_called_once_with({}, start_response)
-        mock_set_context.assert_called_once_with("ProxyFixer", {"token": "NOPE"})
-        mock_capture_message.assert_called_once_with(
-            "Invalid Proxy Token", level="warning"
+        report.assert_called_once_with(
+            {
+                "logger": "warehouse.utils.wsgi",
+                "level": "warning",
+                "message": "Invalid Proxy Token",
+            }
         )
 
     def test_accepts_warehouse_headers(self, mocker):

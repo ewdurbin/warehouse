@@ -33,6 +33,7 @@ from warehouse.organizations.models import OrganizationOIDCIssuer
 if typing.TYPE_CHECKING:
     from sqlalchemy.orm import Session
 
+    from warehouse.oidc.jwt_claims import UploadClaims
     from warehouse.organizations.models import OIDCIssuerType
 
 
@@ -72,7 +73,7 @@ def lookup_custom_issuer_type(
     stmt = select(OrganizationOIDCIssuer.issuer_type).where(
         OrganizationOIDCIssuer.issuer_url == issuer_url
     )
-    return session.scalar(stmt)
+    return session.scalar(stmt.execution_options(redact_parameters=True))
 
 
 def find_publisher_by_issuer(
@@ -129,3 +130,10 @@ class PublisherTokenContext:
 
     def __principals__(self) -> list[str]:
         return [Authenticated, f"oidc:{self.publisher.id}"]
+
+
+@dataclass
+class UploadIdentity(PublisherTokenContext):
+    """Verified Warehouse claims accompanying the publisher provenance."""
+
+    verified: UploadClaims
