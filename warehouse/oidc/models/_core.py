@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Self, TypedDict, TypeVar, Unpack
 from uuid import UUID
@@ -48,6 +50,31 @@ class CheckNamedArguments(TypedDict, total=False):
 CheckClaimCallable = Callable[[C, C, SignedClaims, Unpack[CheckNamedArguments]], bool]
 
 
+def lookup_text(claims: SignedClaims, name: str) -> str:
+    """Check a provider-supplied value before binding it to a PostgreSQL text column."""
+    value = claims[name]
+    if not isinstance(value, str) or re.search(r"[\x00\ud800-\udfff]", value):
+        raise InvalidPublisherError(f"Invalid text for lookup claim {name!r}")
+    return value
+
+
+def provenance_commit(claims: SignedClaims | None) -> str | None:
+    """Publish only full SHA-1 or SHA-256 Git object IDs."""
+    sha = claims.get("sha") if claims else None
+    if isinstance(sha, str) and re.fullmatch(
+        r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", sha
+    ):
+        return sha
+    return None
+
+
+def provenance_text(claims: SignedClaims, name: str) -> str | None:
+    """The optional ref and SHA are later stored in a PostgreSQL JSONB document."""
+    if claims.get(name) is None:
+        return None
+    return lookup_text(claims, name)
+
+
 def check_claim_binary[C](binary_func: Callable[[C, C], bool]) -> CheckClaimCallable[C]:
     """
     Wraps a binary comparison function so that it takes three arguments instead,
@@ -82,6 +109,8 @@ def check_claim_invariant[C](value: C) -> CheckClaimCallable[C]:
         _all_signed_claims: SignedClaims,
         **_kwargs: Unpack[CheckNamedArguments],
     ):
+        if isinstance(value, bool):
+            return ground_truth is signed_claim is value
         return ground_truth == signed_claim == value
 
     return wrapper
@@ -217,18 +246,16 @@ class OIDCPublisherMixin:
         # The presence of an unaccounted claim is not an error, only a warning
         # that the JWT payload has changed.
         known_claims = cls.all_known_claims()
-        unaccounted_claims = sorted(
-            claim
-            for claim in signed_claims
-            if claim not in known_claims
+        has_unaccounted_claims = any(
+            claim not in known_claims
             and not claim.startswith(tuple(cls.__unchecked_prefixed_claims__))
+            for claim in signed_claims
         )
-        if unaccounted_claims:
+        if has_unaccounted_claims:
             with sentry_sdk.new_scope() as scope:
-                scope.fingerprint = unaccounted_claims
+                scope.fingerprint = [cls.__name__, "unaccounted-claims"]
                 sentry_sdk.capture_message(
-                    f"JWT for {cls.__name__} has unaccounted claims: "
-                    f"{unaccounted_claims}"
+                    f"JWT for {cls.__name__} has unaccounted claims"
                 )
 
         # Verify that all required claims are present.

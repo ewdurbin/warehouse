@@ -553,6 +553,19 @@ def _validate_artifact_dependencies(
         )
 
 
+def _reject_inactive_organization(request):
+    request.metrics.increment("warehouse.upload.failed", tags=["reason:org-not-active"])
+    raise _exc_with_message(
+        HTTPBadRequest,
+        (
+            "Organization account owning this project is inactive. "
+            "This may be due to inactive billing for Company Organizations, "
+            "or administrator intervention for Community Organizations. "
+            "Please contact support+orgs@pypi.org."
+        ),
+    )
+
+
 def _ensure_user_can_upload(request: Request) -> None:
     """Enforce per-user upload prerequisites: a verified primary email and 2FA.
 
@@ -827,6 +840,8 @@ def file_upload(request):
     allowed = request.has_permission(Permissions.ProjectsUpload, project)
     if not allowed:
         reason = getattr(allowed, "reason", None)
+        if reason == "org-not-active":
+            _reject_inactive_organization(request)
         if request.user:
             msg = (
                 (
@@ -865,18 +880,7 @@ def file_upload(request):
     # If organization owned project, check if the organization is active.
     # Inactive organizations cannot upload new releases to their projects.
     if project.organization and not project.organization.good_standing:
-        request.metrics.increment(
-            "warehouse.upload.failed", tags=["reason:org-not-active"]
-        )
-        raise _exc_with_message(
-            HTTPBadRequest,
-            (
-                "Organization account owning this project is inactive. "
-                "This may be due to inactive billing for Company Organizations, "
-                "or administrator intervention for Community Organizations. "
-                "Please contact support+orgs@pypi.org."
-            ),
-        )
+        _reject_inactive_organization(request)
 
     # If this is a user identity (i.e: API token) but there exists
     # a trusted publisher for this project, send an email warning that an

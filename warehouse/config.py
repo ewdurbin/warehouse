@@ -17,13 +17,14 @@ import transaction
 from pyramid import renderers
 from pyramid.authorization import Allow, Authenticated
 from pyramid.config import Configurator as _Configurator
-from pyramid.exceptions import HTTPForbidden
+from pyramid.exceptions import ConfigurationError, HTTPForbidden
 from pyramid.httpexceptions import HTTPBadRequest
 from pyramid.tweens import EXCVIEW
 from pyramid_rpc.xmlrpc import XMLRPCRenderer
 
 from warehouse.authnz import Permissions
 from warehouse.constants import MAX_FILESIZE, MAX_PROJECT_SIZE, ONE_GIB, ONE_MIB
+from warehouse.utils.json import load_unique_json
 from warehouse.utils.static import ManifestCacheBuster
 from warehouse.utils.wsgi import ProxyFixer, VhmRootRemover
 
@@ -309,6 +310,15 @@ def maybe_set_redis(settings, name, envvar, coercer=None, default=None, db=None)
         settings.setdefault(name, value)
     elif default is not None:
         settings.setdefault(name, default)
+
+
+def _parse_jwt_verification_keys(configuration):
+    try:
+        return load_unique_json(configuration)
+    except (ValueError, RecursionError) as exc:
+        raise ConfigurationError(
+            "Invalid or duplicate key ID in JWT_VERIFICATION_KEYS"
+        ) from exc
 
 
 def from_base64_encoded_json(configuration):
@@ -686,6 +696,16 @@ def configure(settings=None):
     )
 
     # OIDC feature flags and settings
+    maybe_set(settings, "warehouse.jwt.issuer", "JWT_ISSUER")
+    maybe_set(settings, "warehouse.jwt.upload_audience", "JWT_UPLOAD_AUDIENCE")
+    maybe_set(settings, "warehouse.jwt.signing_key_id", "JWT_SIGNING_KEY_ID")
+    maybe_set(settings, "warehouse.jwt.kms_key_id", "JWT_KMS_KEY_ID")
+    maybe_set(
+        settings,
+        "warehouse.jwt.verification_keys",
+        "JWT_VERIFICATION_KEYS",
+        coercer=_parse_jwt_verification_keys,
+    )
     maybe_set(settings, "warehouse.oidc.audience", "OIDC_AUDIENCE")
 
     maybe_set(
@@ -952,6 +972,7 @@ def configure(settings=None):
 
     # Register support for Macaroon based authentication
     config.include(".macaroons")
+    config.include(".jwt")
 
     # Register support for OIDC based authentication
     config.include(".oidc")

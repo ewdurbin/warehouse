@@ -20,6 +20,9 @@ from warehouse.oidc.models._core import (
     OIDCPublisher,
     PendingOIDCPublisher,
     check_existing_jti,
+    lookup_text,
+    provenance_commit,
+    provenance_text,
 )
 from warehouse.oidc.urls import verify_url_from_reference
 from warehouse.organizations.models import OIDCIssuerType
@@ -91,16 +94,15 @@ def _check_ci_config_ref_uri(
         raise InvalidPublisherError("The ci_config_ref_uri claim is empty")
 
     # Same defensive check as above but for ref_path and sha.
-    ref_path = all_signed_claims.get("ref_path")
-    sha = all_signed_claims.get("sha")
+    ref_path = provenance_text(all_signed_claims, "ref_path")
+    sha = provenance_text(all_signed_claims, "sha")
     if not (ref_path and sha):
         raise InvalidPublisherError("The ref_path and sha claims are empty")
 
     expected = {f"{ground_truth}@{_ref}" for _ref in [ref_path, sha] if _ref}
     if signed_claim not in expected:
         raise InvalidPublisherError(
-            "The ci_config_ref_uri claim does not match, expecting one of "
-            f"{sorted(expected)!r}, got {signed_claim!r}"
+            "The ci_config_ref_uri claim does not match the registered workflow"
         )
 
     return True
@@ -271,9 +273,9 @@ class GitLabPublisherMixin:
 
     @classmethod
     def lookup_by_claims(cls, session: Session, signed_claims: SignedClaims) -> Self:
-        issuer_url = signed_claims["iss"]
-        project_path = signed_claims["project_path"]
-        ci_config_ref_uri = signed_claims["ci_config_ref_uri"]
+        issuer_url = lookup_text(signed_claims, "iss")
+        project_path = lookup_text(signed_claims, "project_path")
+        ci_config_ref_uri = lookup_text(signed_claims, "ci_config_ref_uri")
         namespace, project = project_path.rsplit("/", 1)
         environment = signed_claims.get("environment")
 
@@ -289,7 +291,9 @@ class GitLabPublisherMixin:
             cls.workflow_filepath == workflow_filepath,
             cls.issuer_url == issuer_url,
         )
-        publishers = query.with_session(session).all()
+        publishers = (
+            query.execution_options(redact_parameters=True).with_session(session).all()
+        )
         if publisher := cls._get_publisher_for_environment(publishers, environment):
             return publisher
 
@@ -325,10 +329,15 @@ class GitLabPublisherMixin:
 
     def publisher_url(self, claims: SignedClaims | None = None) -> str | None:
         base = self.publisher_base_url
-        return f"{base}/commit/{claims['sha']}" if claims else base
+        if sha := provenance_commit(claims):
+            return f"{base}/commit/{sha}"
+        return base
 
     @property
     def attestation_identity(self) -> Publisher | None:
+        # pypi-attestations binds this identity to gitlab.com.
+        if self.issuer_url != GITLAB_OIDC_ISSUER_URL:
+            return None
         return GitLabIdentity(
             repository=self.project_path,
             workflow_filepath=self.workflow_filepath,
@@ -336,8 +345,11 @@ class GitLabPublisherMixin:
         )
 
     def stored_claims(self, claims: SignedClaims | None = None) -> dict:
-        claims_obj = claims or SignedClaims({})
-        return {"ref_path": claims_obj.get("ref_path"), "sha": claims_obj.get("sha")}
+        # Older upload workers append /commit/<sha> for any nonempty mapping.
+        # An empty mapping lets them render the repository link as well.
+        if claims and (sha := provenance_commit(claims)):
+            return {"ref_path": claims.get("ref_path"), "sha": sha}
+        return {}
 
     def __str__(self) -> str:
         return self.workflow_filepath

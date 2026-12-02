@@ -24,7 +24,7 @@ class IMacaroonService(Interface):
         Raises InvalidMacaroonError if the macaroon is not valid.
         """
 
-    def verify_signature_only(raw_macaroon):
+    def verify_signature_only(raw_macaroon, *, for_burn=False):
         """
         Returns a macaroon model from the DB if the given raw (serialized)
         macaroon exists and has a valid signature.
@@ -53,6 +53,9 @@ class IMacaroonService(Interface):
 
         An associated identity (either a user or macaroon, by ID) must be specified.
         """
+
+    def revoke_publisher_macaroon(macaroon_id, publisher_id):
+        """Return true if this call deleted the verified publisher macaroon."""
 
     def delete_macaroon(macaroon_id):
         """

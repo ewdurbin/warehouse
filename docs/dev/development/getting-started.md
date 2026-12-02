@@ -249,6 +249,56 @@ TUF trust root for development, and creates the initial set of TUF metadata.
     * RSTUF API: http://localhost:8001
     * TUF Metadata Repository: http://localhost:9001/tuf-metadata/
 
+#### Local JWT signing
+
+Use an example development database for the [Trusted Publisher trial](publisher-upload-jwt.md).
+On an existing development database, run `make runmigrations` first. Use
+separate databases if you compare implementations with different migrations.
+
+```console
+make serve-jwt
+```
+
+This adds `docker-compose.jwt.yml` to the normal development stack. The
+web process creates two RSA signing keys in the local KMS emulator and
+loads their public keys for verification. No cloud credentials or private
+key files are needed. The emulator has no published port. Ordinary
+`make serve` leaves JWT signing disabled. To include a personal Compose
+override, list your base and override files in `COMPOSE_FILE` before
+running `make serve-jwt`.
+
+!!! warning "Use only on a trusted development machine"
+
+    Warehouse's development OIDC backend skips provider signature and replay
+    checks. The trial uses a synthetic Google assertion for the `pypi-local`
+    audience. Warehouse signs and verifies the resulting upload JWT through
+    the same code used with AWS KMS. Never expose the development server or
+    send it real credentials.
+
+In a second terminal in the checkout, run the example against the web
+server inside its own container.
+
+```console
+docker compose exec web python -m dev.compose.kms.trial
+```
+
+The example temporarily registers a publisher on `sampleproject`, requests
+a JWT, uploads the bundled 3.0.0 source distribution and revokes the JWT.
+It expects HTTP 200, 200, 202 and 403 in order. The final upload must fail.
+It prints the key ID and status codes and removes the publisher. The file
+and upload history remain in the example database. You can repeat the trial.
+
+To switch signing keys while keeping the first key available for verification,
+recreate just the web container and repeat the example.
+
+```console
+LOCAL_JWT_KEY=local-2 docker compose -f docker-compose.yml -f docker-compose.jwt.yml up -d --no-deps web
+```
+
+Removing the KMS container discards both keys. Recreate the web container
+as well to pick up fresh keys. Tokens issued under discarded keys no longer
+verify.
+
 ### Resetting the development database
 
 ```console

@@ -308,14 +308,28 @@ class TestGitLabPublisher:
         assert str(publisher) == "subfolder/fakeworkflow.yml"
         assert publisher.publisher_base_url == "https://gitlab.com/fakeowner/fakerepo"
         assert publisher.publisher_url() == "https://gitlab.com/fakeowner/fakerepo"
+        sha = "a1" * 32
         assert (
-            publisher.publisher_url({"sha": "somesha"})
-            == "https://gitlab.com/fakeowner/fakerepo/commit/somesha"
+            publisher.publisher_url({"sha": sha})
+            == f"https://gitlab.com/fakeowner/fakerepo/commit/{sha}"
         )
-        assert publisher.stored_claims({"sha": "somesha", "ref_path": "someref"}) == {
-            "sha": "somesha",
+        assert publisher.stored_claims({"sha": sha, "ref_path": "someref"}) == {
+            "sha": sha,
             "ref_path": "someref",
         }
+
+    @pytest.mark.parametrize(
+        "sha",
+        ["123456", "a" * 65, "ambiguous/path", "header.body.signature", "1234" * 7],
+    )
+    def test_unsafe_commit_is_not_published(self, sha):
+        publisher = gitlab.GitLabPublisher()
+        claims = {"sha": sha, "ref_path": "refs/heads/main"}
+        stored = publisher.stored_claims(claims)
+        assert stored == {}
+        assert publisher.publisher_url(stored) == publisher.publisher_base_url
+        # Existing stored grants can still carry a value predating this filter.
+        assert publisher.publisher_url(claims) == publisher.publisher_base_url
 
     def test_gitlab_publisher_admin_details_with_environment(self):
         publisher = gitlab.GitLabPublisher(
@@ -376,10 +390,9 @@ class TestGitLabPublisher:
 
         gitlab.GitLabPublisher.check_claims_existence(signed_claims)
         sentry_sdk.capture_message.assert_called_once_with(
-            "JWT for GitLabPublisher has unaccounted claims: "
-            "['another-fake-claim', 'fake-claim']"
+            "JWT for GitLabPublisher has unaccounted claims"
         )
-        assert scope.fingerprint == ["another-fake-claim", "fake-claim"]
+        assert scope.fingerprint == ["GitLabPublisher", "unaccounted-claims"]
 
     @pytest.mark.parametrize(
         "missing",
@@ -556,12 +569,7 @@ class TestGitLabPublisher:
                 "refs/heads/main",
                 "somesha",
                 False,
-                (
-                    "The ci_config_ref_uri claim does not match, expecting one of "
-                    "['gitlab.com/foo/bar//workflows/baz.yml@refs/heads/main', "
-                    "'gitlab.com/foo/bar//workflows/baz.yml@somesha'], "
-                    "got 'gitlab.com/upstream/bar//workflows/baz.yml@refs/heads/main'"
-                ),
+                "The ci_config_ref_uri claim does not match the registered workflow",
             ),
             # bad: either ref_path or sha empty
             (
@@ -613,25 +621,14 @@ class TestGitLabPublisher:
                 "somesha",
                 "notrailingslash",
                 False,
-                (
-                    "The ci_config_ref_uri claim does not match, expecting one of "
-                    "['gitlab.com/foo/bar//workflows/baz.yml@notrailingslash', "
-                    "'gitlab.com/foo/bar//workflows/baz.yml@somesha'], "
-                    "got 'gitlab.com/foo/bar//workflows/"
-                    "baz.yml@fake.yml@notrailingslash'"
-                ),
+                "The ci_config_ref_uri claim does not match the registered workflow",
             ),
             (
                 "gitlab.com/foo/bar//workflows/baz.yml@fake.yml@refs/pulls/6",
                 "somesha",
                 "refs/pulls/6",
                 False,
-                (
-                    "The ci_config_ref_uri claim does not match, expecting one of "
-                    "['gitlab.com/foo/bar//workflows/baz.yml@refs/pulls/6', "
-                    "'gitlab.com/foo/bar//workflows/baz.yml@somesha'], "
-                    "got 'gitlab.com/foo/bar//workflows/baz.yml@fake.yml@refs/pulls/6'"
-                ),
+                "The ci_config_ref_uri claim does not match the registered workflow",
             ),
             # bad: missing tail or workflow name or otherwise partial
             (
@@ -639,72 +636,42 @@ class TestGitLabPublisher:
                 "somesha",
                 "notrailingslash",
                 False,
-                (
-                    "The ci_config_ref_uri claim does not match, expecting one of "
-                    "['gitlab.com/foo/bar//workflows/baz.yml@notrailingslash', "
-                    "'gitlab.com/foo/bar//workflows/baz.yml@somesha'], "
-                    "got 'gitlab.com/foo/bar//workflows/baz.yml@'"
-                ),
+                "The ci_config_ref_uri claim does not match the registered workflow",
             ),
             (
                 "gitlab.com/foo/bar//workflows/@",
                 "somesha",
                 "notrailingslash",
                 False,
-                (
-                    "The ci_config_ref_uri claim does not match, expecting one of "
-                    "['gitlab.com/foo/bar//workflows/baz.yml@notrailingslash', "
-                    "'gitlab.com/foo/bar//workflows/baz.yml@somesha'], "
-                    "got 'gitlab.com/foo/bar//workflows/@'"
-                ),
+                "The ci_config_ref_uri claim does not match the registered workflow",
             ),
             (
                 "gitlab.com/foo/bar//workflows/",
                 "somesha",
                 "notrailingslash",
                 False,
-                (
-                    "The ci_config_ref_uri claim does not match, expecting one of "
-                    "['gitlab.com/foo/bar//workflows/baz.yml@notrailingslash', "
-                    "'gitlab.com/foo/bar//workflows/baz.yml@somesha'], "
-                    "got 'gitlab.com/foo/bar//workflows/'"
-                ),
+                "The ci_config_ref_uri claim does not match the registered workflow",
             ),
             (
                 "baz.yml",
                 "somesha",
                 "notrailingslash",
                 False,
-                (
-                    "The ci_config_ref_uri claim does not match, expecting one of "
-                    "['gitlab.com/foo/bar//workflows/baz.yml@notrailingslash', "
-                    "'gitlab.com/foo/bar//workflows/baz.yml@somesha'], "
-                    "got 'baz.yml'"
-                ),
+                "The ci_config_ref_uri claim does not match the registered workflow",
             ),
             (
                 "gitlab.com/foo/bar//workflows/baz.yml@malicious.yml@",
                 "somesha",
                 "notrailingslash",
                 False,
-                (
-                    "The ci_config_ref_uri claim does not match, expecting one of "
-                    "['gitlab.com/foo/bar//workflows/baz.yml@notrailingslash', "
-                    "'gitlab.com/foo/bar//workflows/baz.yml@somesha'], "
-                    "got 'gitlab.com/foo/bar//workflows/baz.yml@malicious.yml@'"
-                ),
+                "The ci_config_ref_uri claim does not match the registered workflow",
             ),
             (
                 "gitlab.com/foo/bar//workflows/baz.yml@@",
                 "somesha",
                 "notrailingslash",
                 False,
-                (
-                    "The ci_config_ref_uri claim does not match, expecting one of "
-                    "['gitlab.com/foo/bar//workflows/baz.yml@notrailingslash', "
-                    "'gitlab.com/foo/bar//workflows/baz.yml@somesha'], "
-                    "got 'gitlab.com/foo/bar//workflows/baz.yml@@'"
-                ),
+                "The ci_config_ref_uri claim does not match the registered workflow",
             ),
             ("", None, None, False, "The ci_config_ref_uri claim is empty"),
         ],
@@ -905,6 +872,17 @@ class TestGitLabPublisher:
             issuer_url="https://gitlab.com",
         )
         assert publisher.verify_url(url) == expected
+
+    def test_self_managed_attestation_identity(self):
+        publisher = gitlab.GitLabPublisher(
+            project="project",
+            namespace="group/subgroup",
+            workflow_filepath=".gitlab-ci.yml",
+            environment="",
+            issuer_url="https://gitlab.example.org",
+        )
+
+        assert publisher.attestation_identity is None
 
     @pytest.mark.parametrize("environment", ["", "some-env"])
     def test_gitlab_publisher_attestation_identity(self, environment):

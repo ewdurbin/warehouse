@@ -33,7 +33,7 @@ def test_includeme(forklift_domain, monkeypatch, mocker):
         mocker.call(
             "forklift.legacy.file_upload",
             "file_upload",
-            auth_methods={"basic-auth", "macaroon"},
+            auth_methods={"basic-auth", "macaroon", "jwt"},
             domain=forklift_domain,
         ),
         mocker.call("forklift.legacy.submit", "submit", domain=forklift_domain),

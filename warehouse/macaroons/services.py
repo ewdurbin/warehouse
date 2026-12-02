@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import dataclasses
 import datetime as dt
 import typing
@@ -13,8 +14,12 @@ from collections.abc import Iterator
 import psycopg
 import pymacaroons
 
-from pymacaroons.exceptions import MacaroonDeserializationException
-from sqlalchemy import select, update
+from pymacaroons.exceptions import (
+    MacaroonDeserializationException,
+    MacaroonInvalidSignatureException,
+)
+from pymacaroons.serializers.binary_serializer import BinarySerializer
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import joinedload
 from sqlalchemy.orm.attributes import set_committed_value
@@ -45,7 +50,96 @@ def _extract_raw_macaroon(prefixed_macaroon: str | None) -> str | None:
     return None if prefix != "pypi" or not raw_macaroon else raw_macaroon
 
 
-def deserialize_raw_macaroon(raw_macaroon: str | None) -> pymacaroons.Macaroon:
+class _InvalidVarintError(ValueError):
+    """A packet field has a truncated or overflowing unsigned integer."""
+
+
+def _utf8_text(raw: bytes) -> str | None:
+    # A strict decoding exception would retain the submitted field.
+    text = raw.decode("utf-8", errors="replace")
+    return text if text.encode() == raw else None
+
+
+class _WholeMacaroonSerializer(BinarySerializer):
+    def deserialize(self, serialized):
+        # Support padded and unpadded credentials. Discarding punctuation here
+        # would silently authenticate a prefix of a malformed Bearer or burn body.
+        serialized = serialized.strip(" \t\r\n")
+        padded = serialized + "=" * (-len(serialized) % 4)
+        standard = padded.replace("-", "+").replace("_", "/")
+        if not standard.isascii():
+            raise InvalidMacaroonError("malformed macaroon")
+        try:
+            raw = base64.b64decode(standard, validate=True)
+        except binascii.Error:
+            raw = b""
+        if not raw:
+            raise InvalidMacaroonError("malformed macaroon")
+        try:
+            return self.deserialize_raw(raw)
+        except _InvalidVarintError:
+            pass
+        raise InvalidMacaroonError("malformed macaroon")
+
+    def _deserialize_v1(self, data):
+        # The upstream decoder includes unknown fields in its exceptions and
+        # trusts each declared packet length. Check the envelope first.
+        offset = 0
+        seen_caveat = False
+        while offset < len(data):
+            prefix = data[offset : offset + 4]
+            if len(prefix) != 4 or any(
+                c not in b"0123456789abcdefABCDEF" for c in prefix
+            ):
+                break
+            end = offset + int(prefix, 16)
+            if end <= offset + 4 or end > len(data) or data[end - 1] != 10:
+                break
+            key, separator, value = data[offset + 4 : end - 1].partition(b" ")
+            if not separator:
+                break
+            if key == b"signature":
+                if end == len(data) and len(value) == 32:
+                    return super()._deserialize_v1(data)
+                break
+            if key not in {b"location", b"identifier", b"cid", b"vid", b"cl"}:
+                break
+            if key == b"cid":
+                seen_caveat = True
+            elif key in {b"vid", b"cl"} and not seen_caveat:
+                break
+            offset = end
+        raise InvalidMacaroonError("unsupported or malformed macaroon")
+
+    def _parse_packet_v2(self, data):
+        # The protocol bounds a uint64 field to ten bytes. The dependency's
+        # decoder accepts an extra zero group at the end of an overlong field.
+        field, offset = _read_uvarint(data, 0, max_bytes=10)
+        if field != self._EOS:
+            _read_uvarint(data, offset, max_bytes=10)
+        rest, packet = super()._parse_packet_v2(data)
+        if packet.field_type == self._LOCATION and _utf8_text(packet.data) is None:
+            raise InvalidMacaroonError("malformed macaroon location")
+        # The pinned V2 parser otherwise ignores everything after the signature.
+        if packet.field_type == self._SIGNATURE and rest:
+            raise MacaroonDeserializationException("Trailing macaroon data")
+        return rest, packet
+
+
+def _burn_caveats_supported(macaroon: pymacaroons.Macaroon) -> bool:
+    # Burn accepts a single token without discharges. The verifier decodes
+    # first-party caveats as text even when it accepts every predicate.
+    for caveat in macaroon.caveats:
+        if not caveat.first_party():
+            return False
+        if _utf8_text(caveat.caveat_id_bytes) is None:
+            return False
+    return True
+
+
+def deserialize_raw_macaroon(
+    raw_macaroon: str | None, *, for_burn: bool = False
+) -> pymacaroons.Macaroon:
     """
     Returns a pymacaroons.Macaroon instance from a raw (serialized) macaroon.
     """
@@ -55,12 +149,19 @@ def deserialize_raw_macaroon(raw_macaroon: str | None) -> pymacaroons.Macaroon:
         raise InvalidMacaroonError("malformed or nonexistent macaroon")
 
     try:
-        return pymacaroons.Macaroon.deserialize(raw_macaroon)
-    except (
-        MacaroonDeserializationException,
-        Exception,  # https://github.com/ecordell/pymacaroons/issues/50
-    ) as e:
-        raise InvalidMacaroonError("malformed macaroon") from e
+        return pymacaroons.Macaroon.deserialize(
+            raw_macaroon, serializer=_WholeMacaroonSerializer()
+        )
+    except MacaroonDeserializationException:
+        # The parser can include untrusted packet contents in its error.
+        pass
+
+    except Exception:
+        # Ordinary authentication fails closed on decoder outages. Burn needs
+        # a server error so a caller can retry the revocation.
+        if for_burn:
+            raise
+    raise InvalidMacaroonError("malformed macaroon")
 
 
 # Packet field types of the v2 macaroon format, which is a stream of
@@ -132,22 +233,26 @@ def _b64_prefix_decode(raw_macaroon: str) -> bytes:
         return b""
 
 
-def _read_uvarint(data: bytes, index: int) -> tuple[int, int]:
+def _read_uvarint(
+    data: bytes, index: int, *, max_bytes: int = _MAX_VARINT_BYTES
+) -> tuple[int, int]:
     """
     Read the LEB128 varint at `index`, returning it and the index after it.
     Raises ValueError if `data` ends mid-varint, or if the varint runs on
     longer than a packet field ever needs.
     """
     value = 0
-    for shift in range(0, 7 * _MAX_VARINT_BYTES, 7):
+    for shift in range(0, 7 * max_bytes, 7):
         if index >= len(data):
-            raise ValueError("varint cut short")
+            raise _InvalidVarintError("varint cut short")
         byte = data[index]
         index += 1
+        if shift == 63 and byte > 1:
+            raise _InvalidVarintError("varint overflows uint64")
         value |= (byte & 0x7F) << shift
         if not byte & 0x80:
             return value, index
-    raise ValueError("varint too long for a packet field")
+    raise _InvalidVarintError("varint too long for a packet field")
 
 
 def _read_packets(data: bytes) -> Iterator[_Packet]:
@@ -245,10 +350,12 @@ def deserialize_partial_macaroon(
 
 def _decode_identifier(macaroon: pymacaroons.Macaroon) -> str:
     """Return a macaroon's UTF-8 identifier or raise InvalidMacaroonError."""
-    try:
-        return macaroon.identifier.decode()
-    except UnicodeDecodeError as e:
-        raise InvalidMacaroonError("malformed macaroon identifier") from e
+    if macaroon.version != pymacaroons.MACAROON_V2:
+        raise InvalidMacaroonError("unsupported macaroon version")
+    identifier = _utf8_text(macaroon.identifier)
+    if identifier is not None:
+        return identifier
+    raise InvalidMacaroonError("malformed macaroon identifier")
 
 
 def _record_attenuations(request: Request, extra: list[str] | None) -> None:
@@ -301,7 +408,7 @@ class DatabaseMacaroonService:
         Returns None if no macaroon has the given ID.
         """
         try:
-            uuid.UUID(macaroon_id)
+            parsed_id = uuid.UUID(macaroon_id)
         except ValueError:
             return None
 
@@ -311,7 +418,7 @@ class DatabaseMacaroonService:
                 joinedload(Macaroon.user),
                 joinedload(Macaroon.oidc_publisher),
             )
-            .filter_by(id=macaroon_id)
+            .filter_by(id=parsed_id)
             .one_or_none()
         )
 
@@ -468,7 +575,9 @@ class DatabaseMacaroonService:
         # without dirtying it (see below).
         set_committed_value(dm, "last_used", now)
 
-    def verify_signature_only(self, raw_macaroon: str) -> Macaroon:
+    def verify_signature_only(
+        self, raw_macaroon: str, *, for_burn: bool = False
+    ) -> Macaroon:
         """
         Returns a macaroon model from the DB if the given raw (serialized)
         macaroon exists and has a valid signature.
@@ -481,24 +590,26 @@ class DatabaseMacaroonService:
         signature.
         """
 
-        m = deserialize_raw_macaroon(raw_macaroon)
+        m = deserialize_raw_macaroon(raw_macaroon, for_burn=for_burn)
         dm = self.find_macaroon(_decode_identifier(m))
 
         if not dm:
             raise InvalidMacaroonError("Macaroon not found")
 
-        try:
-            verifier = pymacaroons.Verifier()
-            # Satisfy every caveat trivially, so that they get incorporated
-            # into the signature check.
-            verifier.satisfy_general(lambda _: True)
-            verifier.verify(m, dm.key)
-            return dm
-        except (
-            pymacaroons.exceptions.MacaroonInvalidSignatureException,
-            Exception,  # noqa: BLE001 https://github.com/ecordell/pymacaroons/issues/50
-        ):
+        if not _burn_caveats_supported(m):
             raise InvalidMacaroonError("Invalid signature")
+        verifier = pymacaroons.Verifier()
+        verifier.satisfy_general(lambda _: True)
+        try:
+            verifier.verify(m, dm.key)
+        except MacaroonInvalidSignatureException:
+            pass
+        except Exception:
+            if for_burn:
+                raise
+        else:
+            return dm
+        raise InvalidMacaroonError("Invalid signature")
 
     def create_macaroon(
         self,
@@ -556,6 +667,18 @@ class DatabaseMacaroonService:
             m.add_first_party_caveat(caveats.serialize(caveat))
         serialized_macaroon = f"pypi-{m.serialize()}"
         return serialized_macaroon, dm
+
+    def revoke_publisher_macaroon(
+        self, macaroon_id: uuid.UUID, publisher_id: uuid.UUID
+    ) -> bool:
+        deleted = self.db.scalar(
+            delete(Macaroon)
+            .where(
+                Macaroon.id == macaroon_id, Macaroon.oidc_publisher_id == publisher_id
+            )
+            .returning(Macaroon.id)
+        )
+        return deleted is not None
 
     def delete_macaroon(self, macaroon_id) -> None:
         """

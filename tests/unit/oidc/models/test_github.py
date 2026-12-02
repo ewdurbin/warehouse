@@ -231,14 +231,29 @@ class TestGitHubPublisher:
         assert str(publisher) == "fakeworkflow.yml"
         assert publisher.publisher_base_url == "https://github.com/fakeowner/fakerepo"
         assert publisher.publisher_url() == "https://github.com/fakeowner/fakerepo"
+        sha = "a1" * 20
         assert (
-            publisher.publisher_url({"sha": "somesha"})
-            == "https://github.com/fakeowner/fakerepo/commit/somesha"
+            publisher.publisher_url({"sha": sha})
+            == f"https://github.com/fakeowner/fakerepo/commit/{sha}"
         )
-        assert publisher.stored_claims({"sha": "somesha", "ref": "someref"}) == {
-            "sha": "somesha",
+        assert publisher.stored_claims({"sha": sha, "ref": "someref"}) == {
+            "sha": sha,
             "ref": "someref",
         }
+
+    @pytest.mark.parametrize(
+        "sha",
+        ["123456", "a" * 65, "ambiguous/path", "header.body.signature", "1234" * 7],
+    )
+    def test_unsafe_commit_is_not_published(self, sha):
+        publisher = github.GitHubPublisher()
+        claims = {"sha": sha, "ref": "refs/heads/main"}
+        assert publisher.stored_claims(claims) == {
+            "sha": None,
+            "ref": "refs/heads/main",
+        }
+        # Existing stored grants can still carry a value predating this filter.
+        assert publisher.publisher_url(claims) == publisher.publisher_base_url
 
     def test_github_publisher_admin_details_with_environment(self):
         publisher = github.GitHubPublisher(
@@ -283,10 +298,9 @@ class TestGitHubPublisher:
 
         github.GitHubPublisher.check_claims_existence(signed_claims)
         sentry_sdk.capture_message.assert_called_once_with(
-            "JWT for GitHubPublisher has unaccounted claims: "
-            "['another-fake-claim', 'fake-claim']"
+            "JWT for GitHubPublisher has unaccounted claims"
         )
-        assert scope.fingerprint == ["another-fake-claim", "fake-claim"]
+        assert scope.fingerprint == ["GitHubPublisher", "unaccounted-claims"]
 
     @pytest.mark.parametrize(
         "custom_claim",
@@ -522,24 +536,14 @@ class TestGitHubPublisher:
                 "somesha",
                 "notrailingslash",
                 False,
-                (
-                    "The job_workflow_ref claim does not match, expecting one of "
-                    "['foo/bar/.github/workflows/baz.yml@notrailingslash', "
-                    "'foo/bar/.github/workflows/baz.yml@somesha'], "
-                    "got 'foo/bar/.github/workflows/baz.yml@fake.yml@notrailingslash'"
-                ),
+                "The job_workflow_ref claim does not match the registered workflow",
             ),
             (
                 "foo/bar/.github/workflows/baz.yml@fake.yml@refs/pulls/6",
                 "somesha",
                 "refs/pulls/6",
                 False,
-                (
-                    "The job_workflow_ref claim does not match, expecting one of "
-                    "['foo/bar/.github/workflows/baz.yml@refs/pulls/6', "
-                    "'foo/bar/.github/workflows/baz.yml@somesha'], "
-                    "got 'foo/bar/.github/workflows/baz.yml@fake.yml@refs/pulls/6'"
-                ),
+                "The job_workflow_ref claim does not match the registered workflow",
             ),
             # bad: missing tail or workflow name or otherwise partial
             (
@@ -547,72 +551,42 @@ class TestGitHubPublisher:
                 "somesha",
                 "notrailingslash",
                 False,
-                (
-                    "The job_workflow_ref claim does not match, expecting one of "
-                    "['foo/bar/.github/workflows/baz.yml@notrailingslash', "
-                    "'foo/bar/.github/workflows/baz.yml@somesha'], "
-                    "got 'foo/bar/.github/workflows/baz.yml@'"
-                ),
+                "The job_workflow_ref claim does not match the registered workflow",
             ),
             (
                 "foo/bar/.github/workflows/@",
                 "somesha",
                 "notrailingslash",
                 False,
-                (
-                    "The job_workflow_ref claim does not match, expecting one of "
-                    "['foo/bar/.github/workflows/baz.yml@notrailingslash', "
-                    "'foo/bar/.github/workflows/baz.yml@somesha'], "
-                    "got 'foo/bar/.github/workflows/@'"
-                ),
+                "The job_workflow_ref claim does not match the registered workflow",
             ),
             (
                 "foo/bar/.github/workflows/",
                 "somesha",
                 "notrailingslash",
                 False,
-                (
-                    "The job_workflow_ref claim does not match, expecting one of "
-                    "['foo/bar/.github/workflows/baz.yml@notrailingslash', "
-                    "'foo/bar/.github/workflows/baz.yml@somesha'], "
-                    "got 'foo/bar/.github/workflows/'"
-                ),
+                "The job_workflow_ref claim does not match the registered workflow",
             ),
             (
                 "baz.yml",
                 "somesha",
                 "notrailingslash",
                 False,
-                (
-                    "The job_workflow_ref claim does not match, expecting one of "
-                    "['foo/bar/.github/workflows/baz.yml@notrailingslash', "
-                    "'foo/bar/.github/workflows/baz.yml@somesha'], "
-                    "got 'baz.yml'"
-                ),
+                "The job_workflow_ref claim does not match the registered workflow",
             ),
             (
                 "foo/bar/.github/workflows/baz.yml@malicious.yml@",
                 "somesha",
                 "notrailingslash",
                 False,
-                (
-                    "The job_workflow_ref claim does not match, expecting one of "
-                    "['foo/bar/.github/workflows/baz.yml@notrailingslash', "
-                    "'foo/bar/.github/workflows/baz.yml@somesha'], "
-                    "got 'foo/bar/.github/workflows/baz.yml@malicious.yml@'"
-                ),
+                "The job_workflow_ref claim does not match the registered workflow",
             ),
             (
                 "foo/bar/.github/workflows/baz.yml@@",
                 "somesha",
                 "notrailingslash",
                 False,
-                (
-                    "The job_workflow_ref claim does not match, expecting one of "
-                    "['foo/bar/.github/workflows/baz.yml@notrailingslash', "
-                    "'foo/bar/.github/workflows/baz.yml@somesha'], "
-                    "got 'foo/bar/.github/workflows/baz.yml@@'"
-                ),
+                "The job_workflow_ref claim does not match the registered workflow",
             ),
             ("", None, None, False, "The job_workflow_ref claim is empty"),
         ],

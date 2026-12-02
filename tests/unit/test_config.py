@@ -10,6 +10,7 @@ import pytest
 
 from pyramid import renderers
 from pyramid.authorization import ACLHelper, Authenticated
+from pyramid.exceptions import ConfigurationError
 from pyramid.tweens import EXCVIEW
 
 from warehouse import config
@@ -464,6 +465,7 @@ def test_configure(monkeypatch, mocker, settings, environment):
             mocker.call(".email"),
             mocker.call(".accounts"),
             mocker.call(".macaroons"),
+            mocker.call(".jwt"),
             mocker.call(".oidc"),
             mocker.call(".attestations"),
             mocker.call(".manage"),
@@ -780,3 +782,11 @@ def test_root_factory_permissions(principal, allowed, permission):
         allowed = allowed | account_permissions
     result = ACLHelper().permits(config.RootFactory(None), principals, permission)
     assert bool(result) == (permission in allowed)
+
+
+def test_duplicate_jwt_verification_key_id(monkeypatch):
+    monkeypatch.setenv(
+        "JWT_VERIFICATION_KEYS", r'{"current":"first","\u0063urrent":"second"}'
+    )
+    with pytest.raises(ConfigurationError, match="duplicate key ID"):
+        config.configure()
