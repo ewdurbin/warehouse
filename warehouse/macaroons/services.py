@@ -19,7 +19,7 @@ from pymacaroons.exceptions import (
     MacaroonInvalidSignatureException,
 )
 from pymacaroons.serializers.binary_serializer import BinarySerializer
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import joinedload
 from sqlalchemy.orm.attributes import set_committed_value
@@ -667,6 +667,18 @@ class DatabaseMacaroonService:
             m.add_first_party_caveat(caveats.serialize(caveat))
         serialized_macaroon = f"pypi-{m.serialize()}"
         return serialized_macaroon, dm
+
+    def revoke_publisher_macaroon(
+        self, macaroon_id: uuid.UUID, publisher_id: uuid.UUID
+    ) -> bool:
+        deleted = self.db.scalar(
+            delete(Macaroon)
+            .where(
+                Macaroon.id == macaroon_id, Macaroon.oidc_publisher_id == publisher_id
+            )
+            .returning(Macaroon.id)
+        )
+        return deleted is not None
 
     def delete_macaroon(self, macaroon_id) -> None:
         """
