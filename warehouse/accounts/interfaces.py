@@ -152,6 +152,9 @@ class IUserService(Interface):
         (IsDisabled: bool, Reason: Optional[DisableReason])
         """
 
+    def is_disabled_user(user):
+        """Check disabled status against a previously loaded account row."""
+
     def has_two_factor(user_id):
         """
         Returns True if the user has any form of two factor

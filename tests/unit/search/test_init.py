@@ -56,7 +56,9 @@ def test_store_projects_skips_audit_only_changes(app_config, db_request):
 
 def test_execute_reindex_success(app_config, mocker):
     delay = mocker.stub(name="delay")
-    app_config.task = lambda x: types.SimpleNamespace(delay=delay)
+    mocker.patch.object(
+        app_config, "task", return_value=types.SimpleNamespace(delay=delay)
+    )
     session = types.SimpleNamespace(
         info={
             "warehouse.search.project_updates": {
@@ -73,7 +75,9 @@ def test_execute_reindex_success(app_config, mocker):
 
 def test_execute_unindex_success(app_config, mocker):
     delay = mocker.stub(name="delay")
-    app_config.task = lambda x: types.SimpleNamespace(delay=delay)
+    mocker.patch.object(
+        app_config, "task", return_value=types.SimpleNamespace(delay=delay)
+    )
     session = types.SimpleNamespace(
         info={
             "warehouse.search.project_deletes": {

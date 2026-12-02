@@ -169,14 +169,7 @@ class TestConsoleAndSMTPEmailSender:
             ),
         )
         captured = capsys.readouterr()
-        expected = """
-Email sent
-Subject: a subject
-From: DevPyPI <noreply@example.com>
-To: somebody@example.com
-HTML: Visualize at http://localhost:1080
-Text: a body"""
-        assert captured.out.strip() == expected.strip()
+        assert captured.out == "Email sent. View the message at http://localhost:1080\n"
 
 
 class TestSESEmailSender:

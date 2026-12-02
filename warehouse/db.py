@@ -15,6 +15,7 @@ import zope.sqlalchemy  # pyright: ignore[reportMissingImports]
 
 from pyramid.renderers import JSON
 from sqlalchemy import event, func, inspect
+from sqlalchemy.engine.interfaces import ExecuteStyle
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
@@ -173,6 +174,36 @@ def _create_session(request):
 
     # Return our session now that it's created and registered
     return session
+
+
+@event.listens_for(sqlalchemy.engine.Engine, "do_execute")
+@event.listens_for(sqlalchemy.engine.Engine, "do_executemany")
+def execute_credential_statement(cursor, statement, parameters, context):
+    """Keep failed OIDC binds out of the SQLAlchemy exception constructor."""
+    sensitive = context.execution_options.get("redact_parameters")
+    if context.isinsert:
+        info = context.compiled.statement.table.info
+        sensitive = sensitive or info.get("redact_insert_parameters")
+        if info.get("redact_publisher_insert"):
+            sensitive = any(
+                row.get("oidc_publisher_id") is not None
+                for row in context.compiled_parameters
+            )
+    if not sensitive:
+        return False
+
+    many = context.execute_style is ExecuteStyle.EXECUTEMANY
+    execute = context.dialect.do_executemany if many else context.dialect.do_execute
+    try:
+        execute(cursor, statement, parameters, context)
+    except psycopg.Error:
+        # psycopg uses named binds. Clear only the failed execution's adapted
+        # dictionaries before SQLAlchemy retains them on a DBAPIError.
+        for row in parameters if many else (parameters,):
+            if isinstance(row, dict):
+                row.clear()
+        raise
+    return True
 
 
 @event.listens_for(sqlalchemy.engine.Engine, "handle_error")

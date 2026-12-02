@@ -71,11 +71,11 @@ class Caveat:
             kwargs[field.name] = value
 
         try:
-            obj = cls(**kwargs)
+            return cls(**kwargs)
         except ValidationError:
-            raise CaveatDeserializationError("invalid values for fields")
-
-        return obj
+            # The validation error retains the caller's field values.
+            pass
+        raise CaveatDeserializationError("invalid values for fields")
 
     def __json__(self, request):
         return self.__serialize__()
@@ -162,13 +162,19 @@ def deserialize_obj(obj: Any) -> Caveat:
         raise CaveatDeserializationError("caveat array cannot be empty")
 
     tag, *fields = obj
-    cls = _caveat_registry.lookup(tag)
+    cls = _caveat_registry.lookup(tag) if type(tag) is int else None
 
     if cls is None:
-        raise CaveatDeserializationError(f"caveat has unknown tag: {tag}")
+        raise CaveatDeserializationError("caveat has unknown tag")
 
     return cls.__deserialize__(fields)
 
 
 def deserialize(data: bytes) -> Caveat:
-    return deserialize_obj(json.loads(data))
+    try:
+        obj = json.loads(data)
+    except ValueError, RecursionError:
+        pass
+    else:
+        return deserialize_obj(obj)
+    raise ValueError("Invalid JSON in macaroon caveat")

@@ -480,6 +480,54 @@ class Project(SitemapMixin, HasEvents, HasObservations, db.Model):
 
     def __acl__(self):
         session = orm_session_from_obj(self)
+        # Get all of the users for this project.
+        user_query = (
+            session.query(Role)
+            .filter(Role.project == self)
+            .options(orm.lazyload(Role.project))
+        )
+        permissions = {
+            (role.user, "Administer" if role.role_name == "Owner" else "Upload")
+            for role in user_query.all()
+        }
+
+        if self.organization and self.organization.is_in_good_standing():
+            # Add all of the team members for this project.
+            team_query = (
+                session.query(TeamProjectRole)
+                .filter(TeamProjectRole.project == self)
+                .options(
+                    orm.lazyload(TeamProjectRole.project),
+                    orm.lazyload(TeamProjectRole.team),
+                )
+            )
+            for role in team_query.all():
+                permissions |= {
+                    (
+                        user,
+                        "Administer" if role.role_name.value == "Owner" else "Upload",
+                    )
+                    for user in role.team.members
+                }
+
+        # Add all organization owners for this project.
+        if self.organization:
+            org_query = (
+                session.query(OrganizationRole)
+                .filter(
+                    OrganizationRole.organization == self.organization,
+                    OrganizationRole.role_name == OrganizationRoleType.Owner,
+                )
+                .options(
+                    orm.lazyload(OrganizationRole.organization),
+                )
+            )
+            permissions |= {(role.user, "Administer") for role in org_query.all()}
+
+        return self.acl_for(permissions, organization=self.organization)
+
+    def acl_for(self, permissions, *, organization, publisher_ids=None):
+        """Build the project ACL from its role holders and publisher links."""
         acls = [
             # TODO: Similar to `warehouse.accounts.models.User.__acl__`, we express the
             #       permissions here in terms of the permissions that the user has on
@@ -534,50 +582,6 @@ class Project(SitemapMixin, HasEvents, HasObservations, db.Model):
             (Allow, Authenticated, Permissions.SubmitMalwareObservation),
         ]
 
-        # Get all of the users for this project.
-        user_query = (
-            session.query(Role)
-            .filter(Role.project == self)
-            .options(orm.lazyload(Role.project))
-        )
-        permissions = {
-            (role.user, "Administer" if role.role_name == "Owner" else "Upload")
-            for role in user_query.all()
-        }
-
-        if self.organization and self.organization.is_in_good_standing():
-            # Add all of the team members for this project.
-            team_query = (
-                session.query(TeamProjectRole)
-                .filter(TeamProjectRole.project == self)
-                .options(
-                    orm.lazyload(TeamProjectRole.project),
-                    orm.lazyload(TeamProjectRole.team),
-                )
-            )
-            for role in team_query.all():
-                permissions |= {
-                    (
-                        user,
-                        "Administer" if role.role_name.value == "Owner" else "Upload",
-                    )
-                    for user in role.team.members
-                }
-
-        # Add all organization owners for this project.
-        if self.organization:
-            org_query = (
-                session.query(OrganizationRole)
-                .filter(
-                    OrganizationRole.organization == self.organization,
-                    OrganizationRole.role_name == OrganizationRoleType.Owner,
-                )
-                .options(
-                    orm.lazyload(OrganizationRole.organization),
-                )
-            )
-            permissions |= {(role.user, "Administer") for role in org_query.all()}
-
         if self.lifecycle_status not in [
             LifecycleStatus.Archived,
             LifecycleStatus.ArchivedNoindex,
@@ -587,9 +591,11 @@ class Project(SitemapMixin, HasEvents, HasObservations, db.Model):
             # each of which serves as an identity with the ability to upload releases
             # (only if the project is not archived or quarantined, and no user
             # on the project is frozen or inactive)
+            if publisher_ids is None:
+                publisher_ids = (publisher.id for publisher in self.oidc_publishers)
             acls.extend(
-                (Allow, f"oidc:{publisher.id}", [Permissions.ProjectsUpload])
-                for publisher in self.oidc_publishers
+                (Allow, f"oidc:{publisher_id}", [Permissions.ProjectsUpload])
+                for publisher_id in publisher_ids
             )
 
         for user, permission_name in sorted(permissions, key=lambda x: (x[1], x[0].id)):
@@ -611,7 +617,7 @@ class Project(SitemapMixin, HasEvents, HasObservations, db.Model):
             if self.lifecycle_status in [
                 LifecycleStatus.Archived,
                 LifecycleStatus.ArchivedNoindex,
-            ] or (self.organization and not self.organization.is_in_good_standing()):
+            ] or (organization and not organization.is_in_good_standing()):
                 # Disallow upload permissions for archived projects or
                 # projects in organizations not in good standing
                 current_permissions.remove(Permissions.ProjectsUpload)

@@ -146,6 +146,7 @@ def test_includeme(config, mocker):
         accounts, "MacaroonSecurityPolicy", autospec=True
     )
 
+    jwt_policy_cls = mocker.patch("warehouse.jwt.security_policy.JWTSecurityPolicy")
     accounts.includeme(config)
 
     assert config.register_service_factory.call_args_list == [
@@ -213,6 +214,7 @@ def test_includeme(config, mocker):
             session_policy_cls.return_value,
             basic_policy_cls.return_value,
             macaroon_policy_cls.return_value,
+            jwt_policy_cls.return_value,
         ]
     )
     assert (

@@ -17,13 +17,14 @@ import transaction
 from pyramid import renderers
 from pyramid.authorization import Allow, Authenticated
 from pyramid.config import Configurator as _Configurator
-from pyramid.exceptions import HTTPForbidden
+from pyramid.exceptions import ConfigurationError, HTTPForbidden
 from pyramid.httpexceptions import HTTPBadRequest
 from pyramid.tweens import EXCVIEW
 from pyramid_rpc.xmlrpc import XMLRPCRenderer
 
 from warehouse.authnz import Permissions
 from warehouse.constants import MAX_FILESIZE, MAX_PROJECT_SIZE, ONE_GIB, ONE_MIB
+from warehouse.utils.json import check_json_syntax
 from warehouse.utils.static import ManifestCacheBuster
 from warehouse.utils.wsgi import ProxyFixer, VhmRootRemover
 
@@ -311,6 +312,23 @@ def maybe_set_redis(settings, name, envvar, coercer=None, default=None, db=None)
         settings.setdefault(name, default)
 
 
+def _parse_jwt_verification_keys(configuration):
+    def unique_key_ids(pairs):
+        keys = dict(pairs)
+        if len(keys) != len(pairs):
+            raise ConfigurationError("Duplicate key ID in JWT_VERIFICATION_KEYS")
+        return keys
+
+    # JSONDecodeError.doc would otherwise retain the entire operator keyring.
+    try:
+        check_json_syntax(configuration)
+    except ValueError, RecursionError:
+        pass
+    else:
+        return json.loads(configuration, object_pairs_hook=unique_key_ids)
+    raise ConfigurationError("Invalid JSON in JWT_VERIFICATION_KEYS")
+
+
 def from_base64_encoded_json(configuration):
     return json.loads(base64.urlsafe_b64decode(configuration.encode("ascii")))
 
@@ -510,6 +528,17 @@ def configure(settings=None):
     )
     maybe_set_compound(settings, "github.oauth", "backend", "GITHUB_OAUTH_BACKEND")
     maybe_set_compound(settings, "gitlab.oauth", "backend", "GITLAB_OAUTH_BACKEND")
+    maybe_set(settings, "warehouse.jwt.issuer", "JWT_ISSUER")
+    maybe_set(settings, "warehouse.jwt.upload_audience", "JWT_UPLOAD_AUDIENCE")
+    maybe_set(settings, "warehouse.jwt.api_audience", "JWT_API_AUDIENCE")
+    maybe_set(settings, "warehouse.jwt.signing_key_id", "JWT_SIGNING_KEY_ID")
+    maybe_set(settings, "warehouse.jwt.kms_key_id", "JWT_KMS_KEY_ID")
+    maybe_set(
+        settings,
+        "warehouse.jwt.verification_keys",
+        "JWT_VERIFICATION_KEYS",
+        coercer=_parse_jwt_verification_keys,
+    )
     maybe_set(
         settings,
         "oidc.backend",
@@ -947,11 +976,14 @@ def configure(settings=None):
     # Register support for sending emails
     config.include(".email")
 
-    # Register our authentication support.
+    # Register account services and request methods.
     config.include(".accounts")
 
     # Register support for Macaroon based authentication
     config.include(".macaroons")
+
+    # Register JWT verification, signing, and token storage.
+    config.include(".jwt")
 
     # Register support for OIDC based authentication
     config.include(".oidc")

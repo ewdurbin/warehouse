@@ -33,6 +33,7 @@ class Macaroon(db.Model):
             "(user_id::text IS NULL) <> (oidc_publisher_id::text IS NULL)",
             name="_user_xor_oidc_publisher_macaroon",
         ),
+        {"info": {"redact_publisher_insert": True}},
     )
 
     # Macaroons come in two forms: they either belong to a user, or they

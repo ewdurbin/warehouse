@@ -87,6 +87,9 @@ def _unauthenticated_userid(request):
 
 
 def includeme(config):
+    # JWT route predicates import account types during module initialization.
+    from warehouse.jwt.security_policy import JWTSecurityPolicy  # noqa: PLC0415
+
     # Register our login service
     config.register_service_factory(database_login_factory, IUserService)
 
@@ -170,6 +173,7 @@ def includeme(config):
                 SessionSecurityPolicy(),
                 BasicAuthSecurityPolicy(),
                 MacaroonSecurityPolicy(),
+                JWTSecurityPolicy(),
             ],
         )
     )

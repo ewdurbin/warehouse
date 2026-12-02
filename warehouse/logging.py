@@ -37,6 +37,27 @@ class GunicornLogger(gunicorn.glogging.Logger):
         if isinstance(status, str):
             status = int(status.split(None, 1)[0])
 
+        path = environ.get("PATH_INFO")
+        query = environ.get("QUERY_STRING")
+        raw_uri = environ.get("RAW_URI")
+        referrer = environ.get("HTTP_REFERER")
+        if path in {
+            "/_/oidc/mint-token",
+            "/_/oidc/github/mint-token",
+            "/_/oidc/burn-token",
+            "/legacy/",
+            "/danger-api/echo",
+        } or (
+            isinstance(path, str)
+            and path.startswith("/danger-api/projects/")
+            and path.endswith("/observations")
+        ):
+            # Clients can accidentally submit credentials in the query string.
+            # Preserve the request path for diagnosis without logging full URLs.
+            query = referrer = None
+            if raw_uri:
+                raw_uri = raw_uri.partition("?")[0]
+
         self.access_log.info(
             "http_request",
             extra={
@@ -47,15 +68,15 @@ class GunicornLogger(gunicorn.glogging.Logger):
                 "remote_addr": environ.get("REMOTE_ADDR_HASHED")
                 or environ.get("REMOTE_ADDR"),
                 "method": environ.get("REQUEST_METHOD"),
-                "path": environ.get("PATH_INFO"),
-                "query": environ.get("QUERY_STRING"),
+                "path": path,
+                "query": query,
                 # PATH_INFO is percent-decoded; keep the exact wire bytes too,
                 # since probes hide in the encoding (e.g. /simple/foo%2E%2E/).
-                "raw_uri": environ.get("RAW_URI"),
+                "raw_uri": raw_uri,
                 "protocol": environ.get("SERVER_PROTOCOL"),
                 "status": status,
                 "size": getattr(resp, "sent", None),
-                "referrer": environ.get("HTTP_REFERER"),
+                "referrer": referrer,
                 "user_agent": environ.get("HTTP_USER_AGENT"),
                 # Resolved by ProxyFixer from the CDN's GeoIP headers.
                 "country": environ.get("GEOIP_COUNTRY_CODE"),
@@ -112,6 +133,12 @@ def includeme(config: Configurator) -> None:
 
     level = settings.get("logging.level", "INFO")
 
+    # The SDK's DEBUG wire logs contain AWS session credentials and KMS signatures.
+    sdk_loggers = {}
+    if settings.get("warehouse.jwt.kms_key_id"):
+        numeric_level = logging.getLevelNamesMapping().get(level, level)
+        sdk_loggers["botocore"] = {"level": max(logging.INFO, numeric_level)}
+
     # Applied to every record, structlog-born and foreign alike, so both
     # populations end up with the same shape.
     shared_processors: list[structlog.typing.Processor] = [
@@ -152,6 +179,7 @@ def includeme(config: Configurator) -> None:
                 },
             },
             "loggers": {
+                **sdk_loggers,
                 "datadog.dogstatsd": {"level": "ERROR"},
                 "gunicorn": {
                     "propagate": False,

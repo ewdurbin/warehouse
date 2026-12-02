@@ -22,6 +22,8 @@ import structlog
 import transaction
 import webtest as _webtest
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from jinja2 import Environment, FileSystemLoader
 from psycopg.errors import InvalidCatalogName
 from pypi_attestations import Attestation, Envelope, Provenance, VerificationMaterial
@@ -54,6 +56,13 @@ from warehouse.email import services as email_services
 from warehouse.email.interfaces import IEmailSender
 from warehouse.helpdesk import services as helpdesk_services
 from warehouse.helpdesk.interfaces import IAdminNotificationService, IHelpDeskService
+from warehouse.jwt.interfaces import IJWTIssuer, IJWTRegistry, IJWTVerifier
+from warehouse.jwt.services import (
+    DatabaseJWTRegistry,
+    DisabledJWTIssuer,
+    DisabledJWTVerifier,
+)
+from warehouse.jwt.signing import TestJWTSignerService as JWTTestSigner
 from warehouse.macaroons import services as macaroon_services
 from warehouse.macaroons.interfaces import IMacaroonService
 from warehouse.metrics import IMetricsService
@@ -77,6 +86,7 @@ from .common.db import Session
 from .common.db.accounts import EmailFactory, UserFactory
 from .common.db.ip_addresses import IpAddressFactory
 from .common.forms import FormRequest
+from .common.jwt import API_AUDIENCE, ISSUER, UPLOAD_AUDIENCE
 
 _HERE = Path(__file__).parent.resolve()
 _FIXTURES = _HERE / "_fixtures"
@@ -191,6 +201,7 @@ def pyramid_services(
     activestate_oidc_service,
     integrity_service,
     macaroon_service,
+    jwt_registry,
     helpdesk_service,
     notification_service,
     query_results_cache_service,
@@ -220,6 +231,9 @@ def pyramid_services(
     )
     services.register_service(integrity_service, IIntegrityService, None)
     services.register_service(macaroon_service, IMacaroonService, None, name="")
+    services.register_service(jwt_registry, IJWTRegistry, None)
+    services.register_service(DisabledJWTIssuer(), IJWTIssuer, None)
+    services.register_service(DisabledJWTVerifier(), IJWTVerifier, None, name="upload")
     services.register_service(helpdesk_service, IHelpDeskService, None)
     services.register_service(notification_service, IAdminNotificationService)
     services.register_service(query_results_cache_service, IQueryResultsCache)
@@ -523,6 +537,40 @@ def project_service(db_session, metrics, ratelimiters=None):
     return packaging_services.ProjectService(
         db_session, metrics, ratelimiters=ratelimiters
     )
+
+
+@pytest.fixture
+def jwt_registry(db_session):
+    return DatabaseJWTRegistry(db_session)
+
+
+@pytest.fixture(scope="session")
+def warehouse_jwt_key():
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+@pytest.fixture
+def warehouse_jwt_signer(warehouse_jwt_key):
+    return JWTTestSigner(key_id="current", key=warehouse_jwt_key)
+
+
+@pytest.fixture
+def warehouse_jwt_settings(warehouse_jwt_key):
+    return {
+        "warehouse.jwt.issuer": ISSUER,
+        "warehouse.jwt.upload_audience": UPLOAD_AUDIENCE,
+        "warehouse.jwt.api_audience": API_AUDIENCE,
+        "warehouse.jwt.signing_key_id": "current",
+        "warehouse.jwt.kms_key_id": "alias/pypi-access",
+        "warehouse.jwt.verification_keys": {
+            "current": warehouse_jwt_key.public_key()
+            .public_bytes(
+                serialization.Encoding.PEM,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            .decode()
+        },
+    }
 
 
 @pytest.fixture
@@ -874,9 +922,6 @@ class _MockRedis:
         del self.cache[key]
         self.ttls.pop(key, None)
 
-    def execute(self):
-        pass
-
     def exists(self, key):
         return key in self.cache
 
@@ -903,8 +948,24 @@ class _MockRedis:
     def get(self, key):
         return self.cache.get(key)
 
-    def pipeline(self):
-        return self
+    def execute(self):
+        pass
+
+    def pipeline(self, *, transaction=True):
+        if transaction:
+            return self
+        commands = mock.Mock(spec=self)
+
+        def execute(*, raise_on_error):
+            assert raise_on_error is False
+            queued = list(commands.method_calls)
+            commands.reset_mock()
+            return [
+                getattr(self, name)(*args, **kwargs) for name, args, kwargs in queued
+            ]
+
+        commands.execute = execute
+        return commands
 
     def register_script(self, script):
         return script  # pragma: no cover
@@ -914,17 +975,19 @@ class _MockRedis:
         return [key for key in self.cache if re.search(search, key)]
 
     def set(self, key, value=None, *_args, **_kwargs):
+        previous = self.cache.get(key)
+        get = _kwargs.get("get", False)
         if _kwargs.get("nx", False) and key in self.cache:
-            return None
+            return previous if get else None
         # codespell:ignore-begin 'exat'
         # Real Redis immediately evicts a key when exat is in the past.
         exat = _kwargs.get("exat")
         if exat is not None and exat <= time.time():
             self.cache.pop(key, None)
-            return True
+            return previous if get else True
         # codespell:ignore-end
         self.cache[key] = value
-        return True
+        return previous if get else True
 
     def setex(self, key, value, _seconds):
         self.cache[key] = value

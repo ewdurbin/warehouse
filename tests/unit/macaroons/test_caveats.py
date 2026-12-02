@@ -590,3 +590,23 @@ def test_attenuations(issued, embedded, expected):
         m.add_first_party_caveat(predicate)
 
     assert attenuations(m, issued) == expected
+
+
+def test_unknown_caveat_diagnostic_omits_input():
+    with pytest.raises(caveats.CaveatError) as error:
+        caveats.deserialize(b'["local-private-marker"]')
+    assert error.value.args == ("caveat has unknown tag",)
+
+
+@pytest.mark.parametrize("data", [b"[[]]", b"[{}]", b"[false]", b"[0.0]"])
+def test_caveat_tag_requires_an_integer(data):
+    with pytest.raises(CaveatError, match="unknown tag"):
+        deserialize(data)
+
+
+@pytest.mark.parametrize("data", [b'["private-marker"', b"\xffprivate-marker"])
+def test_invalid_json_drops_submitted_caveat(data):
+    with pytest.raises(ValueError, match="Invalid JSON") as error:
+        deserialize(data)
+    assert type(error.value) is ValueError
+    assert error.value.__context__ is None
