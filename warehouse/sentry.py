@@ -6,6 +6,7 @@ from sentry_sdk.integrations.celery import CeleryIntegration
 from sentry_sdk.integrations.logging import LoggingIntegration
 from sentry_sdk.integrations.pyramid import PyramidIntegration
 from sentry_sdk.integrations.sqlalchemy import SqlalchemyIntegration
+from sentry_sdk.utils import iter_event_frames
 from webob.request import DisconnectionError
 
 
@@ -48,6 +49,27 @@ ignore_strings = [
 
 
 def before_send(event, hint):
+    if (
+        event.get("logger") == "warehouse.utils.wsgi"
+        and event.get("message") == "Invalid Proxy Token"
+    ):
+        # This warning runs before routing. The SDK can add request data and
+        # stack locals even when the caller supplies only a constant message.
+        return {
+            key: event[key]
+            for key in (
+                "event_id",
+                "timestamp",
+                "platform",
+                "release",
+                "environment",
+                "logger",
+                "level",
+                "message",
+            )
+            if key in event
+        }
+
     if "message" in event and any(s in event["message"] for s in ignore_strings):
         return None
 
@@ -58,7 +80,30 @@ def before_send(event, hint):
             or type(exc_value).__name__ in ignore_exceptions
         ):
             return None
-        return event
+
+    if event.get("transaction") in {
+        "oidc.mint_token",
+        "oidc.github.mint_token",
+        "oidc.burn_token",
+        "forklift.legacy.file_upload",
+    }:
+        # Sampled transactions carry SDK span attributes, including replay
+        # commands. Error events below still provide a redacted traceback.
+        if event.get("type") == "transaction":
+            return None
+        # SDK header filters do not cover the raw request or intermediate
+        # credentials held by a view or verifier when a service fails.
+        request = event.get("request", {})
+        request.pop("data", None)
+        request.pop("query_string", None)
+        # The referring page can carry credentials in its query string.
+        request.get("headers", {}).pop("Referer", None)
+        # Redis records the replay key, including the signed assertion identifier.
+        for crumb in event.get("breadcrumbs", {}).get("values", []):
+            if crumb.get("category") == "redis":
+                crumb["message"] = crumb.pop("data", {}).get("redis.command", "Redis")
+        for frame in iter_event_frames(event):
+            frame.pop("vars", None)
     return event
 
 
@@ -69,6 +114,7 @@ def includeme(config):
         release=config.registry.settings.get("warehouse.commit"),
         transport=config.registry.settings.get("sentry.transport"),
         before_send=before_send,
+        before_send_transaction=before_send,
         attach_stacktrace=True,
         integrations=[
             # This allows us to not create a tween

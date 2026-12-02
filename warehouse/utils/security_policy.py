@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
+import binascii
 import enum
 
 from pyramid.interfaces import ISecurityPolicy
@@ -9,6 +11,26 @@ from zope.interface import implementer
 
 from warehouse.accounts.utils import UserContext
 from warehouse.authnz import Permissions
+
+
+def decode_basic_credentials(
+    value: str, *, validate: bool
+) -> tuple[bytes, bytes] | None:
+    """Split Basic credentials without decoding the caller's password as text."""
+    if validate:
+        value = value.strip(" ")
+        if not value.isascii():
+            return None
+    else:
+        value = value.strip()
+    try:
+        payload = base64.b64decode(
+            value.encode("utf-8", "surrogatepass"), validate=validate
+        )
+    except binascii.Error:
+        return None
+    username, separator, password = payload.partition(b":")
+    return (username, password) if separator else None
 
 
 # NOTE: Is there a better place for this to live? It may not even need to exist
@@ -23,6 +45,7 @@ class AuthenticationMethod(enum.Enum):
     BASIC_AUTH = "basic-auth"
     SESSION = "session"
     MACAROON = "macaroon"
+    JWT = "jwt"
     # Placeholder for the Maintainer API, the key-authenticated surface kept
     # distinct from Upload API Tokens (macaroons). No policy implements it yet.
     API_KEY = "api-key"
@@ -37,7 +60,11 @@ class AuthenticationMethod(enum.Enum):
 # endpoints authenticate with API_KEY instead.
 PERMISSION_AUTH_METHODS: dict[Permissions, frozenset[AuthenticationMethod]] = {
     Permissions.ProjectsUpload: frozenset(
-        {AuthenticationMethod.MACAROON, AuthenticationMethod.BASIC_AUTH}
+        {
+            AuthenticationMethod.MACAROON,
+            AuthenticationMethod.BASIC_AUTH,
+            AuthenticationMethod.JWT,
+        }
     ),
     # Transitional: move to the Maintainer API, then delete.
     Permissions.APIEcho: frozenset({AuthenticationMethod.MACAROON}),

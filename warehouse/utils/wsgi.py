@@ -46,8 +46,24 @@ class ProxyFixer:
     def __call__(self, environ, start_response):
         # Determine if the request comes from a trusted proxy or not by looking
         # for a token in the request.
-        request_token = environ.get("HTTP_WAREHOUSE_TOKEN")
-        if request_token is not None and hmac.compare_digest(self.token, request_token):
+        request_token = environ.pop("HTTP_WAREHOUSE_TOKEN", None)
+        trusted_proxy = (
+            self.token
+            and request_token
+            and request_token.isascii()
+            and hmac.compare_digest(self.token, request_token)
+        )
+        if request_token is not None and not trusted_proxy:
+            sentry_sdk.capture_event(
+                {
+                    "logger": __name__,
+                    "level": "warning",
+                    "message": "Invalid Proxy Token",
+                }
+            )
+        del request_token
+
+        if trusted_proxy:
             # Compute our values from the environment.
             proto = environ.get("HTTP_WAREHOUSE_PROTO", "")
             remote_addr = environ.get("HTTP_WAREHOUSE_IP", "")
@@ -66,18 +82,6 @@ class ProxyFixer:
         # X-Forwarded-* headers, assuming that whatever we have in front of us
         # will strip invalid ones.
         else:
-            # If there IS a token, but it doesn't match, then tell us about it.
-            if request_token is not None and not hmac.compare_digest(
-                self.token, request_token
-            ):
-                sentry_sdk.set_context(
-                    self.__class__.__name__, {"token": request_token}
-                )
-                sentry_sdk.capture_message(
-                    "Invalid Proxy Token",
-                    level="warning",
-                )
-
             proto = environ.get("HTTP_X_FORWARDED_PROTO", "")
 
             # Special case: if we don't see a X-Forwarded-For, this may be a local
@@ -114,7 +118,6 @@ class ProxyFixer:
             "HTTP_X_FORWARDED_FOR",
             "HTTP_X_FORWARDED_HOST",
             "HTTP_X_FORWARDED_PORT",
-            "HTTP_WAREHOUSE_TOKEN",
             "HTTP_WAREHOUSE_PROTO",
             "HTTP_WAREHOUSE_IP",
             "HTTP_WAREHOUSE_HASHED_IP",

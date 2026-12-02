@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import typing
 import warnings
 
@@ -11,6 +12,7 @@ import redis
 import requests
 import sentry_sdk
 
+from redis.exceptions import ResponseError
 from zope.interface import implementer
 
 from warehouse.metrics.interfaces import IMetricsService
@@ -31,6 +33,62 @@ if typing.TYPE_CHECKING:
     from sqlalchemy.orm import Session
 
     from warehouse.packaging import Project
+
+
+def _provider_document(url: str) -> dict | None:
+    """Fetch discovery metadata over HTTPS, including on every redirect."""
+    with requests.Session() as client:
+        del client.adapters["http://"]
+        try:
+            response = client.get(url, timeout=5)
+            if response.ok:
+                document = response.json()
+                if isinstance(document, dict):
+                    return document
+        except requests.RequestException:
+            pass
+    return None
+
+
+def _provider_verification_keys(entries: list) -> dict[str, dict]:
+    """Cache public material only, with a single eligible RSA key per kid."""
+    keys: dict[str, dict | None] = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(kid := entry.get("kid"), str):
+            continue
+        if (
+            entry.get("kty") != "RSA"
+            or entry.get("alg", "RS256") != "RS256"
+            or entry.get("use", "sig") != "sig"
+            or entry.keys() & {"d", "p", "q", "dp", "dq", "qi", "oth"}
+        ):
+            continue
+
+        # Both declarations, when present, must permit signature verification.
+        ops = entry.get("key_ops", ["verify"])
+        if (
+            not isinstance(ops, list)
+            or not all(isinstance(op, str) for op in ops)
+            or "verify" not in ops
+            or len(ops) != len(set(ops))
+            or ("use" in entry and set(ops) - {"sign", "verify"})
+        ):
+            continue
+        if not all(isinstance(entry.get(name), str) for name in ("n", "e")):
+            continue
+
+        try:
+            public = jwt.algorithms.RSAAlgorithm.from_jwk(
+                {"kty": "RSA", "n": entry["n"], "e": entry["e"]}
+            )
+        except ValueError, jwt.InvalidKeyError, OverflowError:
+            continue
+        # Canonical RSA numbers also let two descriptions of the same key
+        # coexist. A second distinct key makes this ID ambiguous for the set.
+        key = jwt.algorithms.RSAAlgorithm.to_jwk(public, as_dict=True)
+        key["kid"] = kid
+        keys[kid] = key if keys.get(kid, key) == key else None
+    return {kid: key for kid, key in keys.items() if key is not None}
 
 
 @implementer(IOIDCPublisherService)
@@ -56,8 +114,8 @@ class OIDCPublisherService:
         Store the given keyset for the given **issuer**, setting the timeout key
         in the process.
         """
-        _publisher_jwk_key = f"/warehouse/oidc/jwks/{issuer_url}"
-        _publisher_timeout_key = f"{_publisher_jwk_key}/timeout"
+        _publisher_jwk_key = f"/warehouse/oidc/rs256-keys/{issuer_url}"
+        _publisher_timeout_key = f"/warehouse/oidc/rs256-cooldown/{issuer_url}"
 
         with redis.StrictRedis.from_url(self.cache_url) as r:
             r.set(_publisher_jwk_key, json.dumps(keys))
@@ -68,8 +126,8 @@ class OIDCPublisherService:
         Return the cached keyset for the given issuer, or an empty
         keyset if no keys are currently cached.
         """
-        _publisher_jwk_key = f"/warehouse/oidc/jwks/{issuer_url}"
-        _publisher_timeout_key = f"{_publisher_jwk_key}/timeout"
+        _publisher_jwk_key = f"/warehouse/oidc/rs256-keys/{issuer_url}"
+        _publisher_timeout_key = f"/warehouse/oidc/rs256-cooldown/{issuer_url}"
 
         with redis.StrictRedis.from_url(self.cache_url) as r:
             keys = r.get(_publisher_jwk_key)
@@ -100,55 +158,37 @@ class OIDCPublisherService:
 
         oidc_url = f"{issuer_url}/.well-known/openid-configuration"
 
-        resp = requests.get(oidc_url, timeout=5)
-
-        # For whatever reason, an OIDC publisher's configuration URL might be
-        # offline. We don't want to completely explode here, since other
-        # publishers might still be online (and need updating), so we spit
-        # out an error and return None instead of raising.
-        if not resp.ok:
+        oidc_conf = _provider_document(oidc_url)
+        if oidc_conf is None:
             sentry_sdk.capture_message(
-                f"OIDC publisher {self.publisher} failed to return configuration: "
-                f"{oidc_url}"
+                f"OIDC publisher {self.publisher} failed to return configuration"
             )
             return keys
-
-        oidc_conf = resp.json()
+        if oidc_conf.get("issuer") != issuer_url:
+            sentry_sdk.capture_message("OIDC discovery issuer mismatch")
+            return keys
         jwks_url = oidc_conf.get("jwks_uri")
-
-        # A valid OIDC configuration MUST have a `jwks_uri`, but we
-        # defend against its absence anyways.
-        if jwks_url is None:
+        if not isinstance(jwks_url, str):
             sentry_sdk.capture_message(
                 f"OIDC publisher {self.publisher} is returning malformed "
                 "configuration (no jwks_uri)"
             )
             return keys
 
-        resp = requests.get(jwks_url, timeout=5)
-
-        # Same reasoning as above.
-        if not resp.ok:
+        jwks_conf = _provider_document(jwks_url)
+        if jwks_conf is None:
             sentry_sdk.capture_message(
-                f"OIDC publisher {self.publisher} failed to return JWKS JSON: "
-                f"{jwks_url}"
+                f"OIDC publisher {self.publisher} failed to return JWKS JSON"
             )
             return keys
-
-        jwks_conf = resp.json()
         new_keys = jwks_conf.get("keys")
-
-        # Another sanity test: an OIDC publisher should never return an empty
-        # keyset, but there's nothing stopping them from doing so. We don't
-        # want to cache an empty keyset just in case it's a short-lived error,
-        # so we check here, error, and return the current cache instead.
-        if not new_keys:
+        if not isinstance(new_keys, list) or not new_keys:
             sentry_sdk.capture_message(
                 f"OIDC publisher {self.publisher} returned JWKS JSON but no keys"
             )
             return keys
 
-        keys = {key["kid"]: key for key in new_keys}
+        keys = _provider_verification_keys(new_keys)
         self._store_keyset(issuer_url, keys)
 
         return keys
@@ -167,13 +207,10 @@ class OIDCPublisherService:
                 "warehouse.oidc.get_key.error",
                 tags=[
                     f"publisher:{self.publisher}",
-                    f"key_id:{key_id}",
                     f"issuer_url:{self.issuer_url}",
                 ],
             )
-            raise jwt.PyJWTError(
-                f"Key ID {key_id!r} not found for issuer {issuer_url!r}"
-            )
+            raise jwt.PyJWTError(f"Key ID not found for issuer {issuer_url!r}")
         return jwt.PyJWK(keyset[key_id])
 
     def _get_key_for_token(self, token, issuer_url: str) -> jwt.PyJWK:
@@ -188,31 +225,65 @@ class OIDCPublisherService:
             raise jwt.PyJWTError(f"Key ID not found for issuer {issuer_url!r}")
         return self._get_key(unverified_header["kid"], issuer_url)
 
+    def _replay_key(self, jti: str) -> memoryview:
+        # Keep the existing wire key. A memoryview also prevents Redis tracing
+        # from formatting its contents. Distinct surrogate IDs stay distinct.
+        key = f"/warehouse/oidc/{self.issuer_url}/{jti}"
+        return memoryview(key.encode("utf-8", errors="surrogatepass"))
+
     def jwt_identifier_exists(self, jti: str) -> bool:
         """
         Check if a JWT Token Identifier has already been used.
         """
         with redis.StrictRedis.from_url(self.cache_url) as r:
-            return bool(r.exists(f"/warehouse/oidc/{self.issuer_url}/{jti}"))
+            return bool(r.exists(self._replay_key(jti)))  # type: ignore[arg-type]
 
     def store_jwt_identifier(self, jti: str, expiration: int) -> bool:
         """
         Atomically store the JTI if it does not already exist.
 
-        Returns True if the JTI was newly stored, False if it already existed.
+        Return True only for a newly stored, unexpired reservation.
         """
         with redis.StrictRedis.from_url(self.cache_url) as r:
             # The key must outlive the full window during which PyJWT accepts
             # the token. PyJWT allows up to ``_JWT_LEEWAY`` seconds past
             # ``exp``, so we add an extra 5-second margin on top.
-            result = r.set(
-                f"/warehouse/oidc/{self.issuer_url}/{jti}",
-                exat=expiration + _JWT_LEEWAY + 5,  # codespell:ignore exat
-                value="",  # empty value to lower memory usage
-                nx=True,
-            )
-            # r.set(..., nx=True) returns True if key was created, None if exists
-            return result is True
+            key = self._replay_key(jti)
+            # PyJWT uses whole seconds for NumericDate verification; Redis
+            # also requires an integer absolute expiration.
+            deadline = int(expiration) + _JWT_LEEWAY + 5
+            # SET NX GET returns the previous value. The first call must see
+            # no reservation and the second must see exactly the marker we set.
+            # An elapsed absolute expiry leaves no marker to confirm.
+            marker = secrets.token_hex(16)
+            pipeline = r.pipeline(transaction=False)
+            for _ in range(2):
+                pipeline.set(
+                    key,  # type: ignore[arg-type]
+                    marker,
+                    nx=True,
+                    get=True,
+                    exat=deadline,  # codespell:ignore exat
+                )
+            # The transactional client annotates queue failures with the command
+            # arguments, including the assertion ID. Inspect bare Redis replies.
+            try:
+                previous, confirmed = pipeline.execute(raise_on_error=False)
+            except ResponseError:
+                pass
+            else:
+                if not isinstance(previous, ResponseError) and not isinstance(
+                    confirmed, ResponseError
+                ):
+                    # Redis URLs can opt into decoded string replies.
+                    expected = (
+                        r.get_encoder().encode(marker)
+                        if isinstance(confirmed, bytes)
+                        else marker
+                    )
+                    return previous is None and confirmed == expected
+
+        raise ResponseError("OIDC replay reservation failed")
 
     def verify_jwt_signature(
         self, unverified_token: str, issuer_url: str
@@ -266,11 +337,16 @@ class OIDCPublisherService:
             )
             if not isinstance(e, jwt.PyJWTError):
                 with sentry_sdk.new_scope() as scope:
-                    scope.fingerprint = [e]
+                    scope.fingerprint = [
+                        "unexpected-oidc-verification",
+                        type(e).__name__,
+                    ]
                     # We expect pyjwt to only raise subclasses of PyJWTError, but
                     # we can't enforce this. Other exceptions indicate an abstraction
                     # leak, so we log them for upstream reporting.
-                    sentry_sdk.capture_message(f"JWT backend raised generic error: {e}")
+                    sentry_sdk.capture_message(
+                        "Unexpected upstream JWT verification error"
+                    )
             return None
 
     def find_publisher(

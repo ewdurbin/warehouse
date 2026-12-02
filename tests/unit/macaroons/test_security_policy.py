@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
 import types
 
 import pymacaroons
@@ -33,7 +34,11 @@ from ...common.db.macaroons import MacaroonFactory
         ("notarealtoken", None),
         ("maybeafuturemethod foobar", None),
         ("token foobar", "foobar"),
+        ("Basic X190b2tlbl9fOmZvb2Jhcg==,Bearer other", None),
+        ("Token token-one,Bearer other", None),
         ("bearer foobar", "foobar"),
+        ("Bearer token-one,Bearer-token-two", None),
+        ("Bearer token-one Bearer token-two", None),
         ("basic X190b2tlbl9fOmZvb2Jhcg==", "foobar"),  # "__token__:foobar"
     ],
 )
@@ -63,6 +68,9 @@ def test_extract_http_macaroon_counts_once_per_request(pyramid_request, metrics)
     ("auth", "result"),
     [
         ("notbase64", None),
+        ("X190b2tlbl9fOmZvb2Jhcg==, Bearer other", None),
+        ("X190b2!tlbl9fOmZvb2Jhcg==", None),
+        ("  X190b2tlbl9fOmZvb2Jhcg==", "foobar"),
         ("bm90YXJlYWx0b2tlbg==", None),  # "notarealtoken"
         ("QGJhZHVzZXI6Zm9vYmFy", None),  # "@baduser:foobar"
         ("X190b2tlbl9fOmZvb2Jhcg==", "foobar"),  # "__token__:foobar"
@@ -71,6 +79,18 @@ def test_extract_http_macaroon_counts_once_per_request(pyramid_request, metrics)
 )
 def test_extract_basic_macaroon(auth, result):
     assert security_policy._extract_basic_macaroon(auth) == result
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (base64.b64encode(b"__token__:secret\xff").decode(), None),
+        (base64.b64encode("__token__:\u2003value\t".encode()).decode(), "value"),
+        ("\u2003X190b2tlbl9fOmZvbw==", None),
+    ],
+)
+def test_basic_macaroon_text_boundaries(value, expected):
+    assert security_policy._extract_basic_macaroon(value) == expected
 
 
 class TestMacaroonSecurityPolicy:
@@ -425,3 +445,11 @@ class TestMacaroonSecurityPolicy:
         assert result.s == (
             f"API tokens are not valid for permission: {invalid_permission}!"
         )
+
+
+def test_unknown_scheme_is_not_a_metric_label(pyramid_request, metrics):
+    pyramid_request.headers["Authorization"] = "synthetic-private-value credential"
+    assert security_policy._extract_http_macaroon(pyramid_request) is None
+    metrics.increment.assert_called_once_with(
+        "warehouse.macaroon.auth_method", tags=["method:other"]
+    )

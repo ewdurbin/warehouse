@@ -213,3 +213,10 @@ def test_check_existing_jti_fails(mocker, metrics):
     metrics.increment.assert_called_once_with(
         "warehouse.oidc.reused_token", tags=["publisher:fakepublisher"]
     )
+
+
+@pytest.mark.parametrize("value", [42, {"private": True}, "abc\x00", "\ud800"])
+def test_lookup_text_rejects_unbindable_claim(value):
+    with pytest.raises(errors.InvalidPublisherError) as exc_info:
+        _core.lookup_text({"id": value}, "id")
+    assert str(exc_info.value) == "Invalid text for lookup claim 'id'"

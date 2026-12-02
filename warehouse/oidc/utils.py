@@ -72,7 +72,7 @@ def lookup_custom_issuer_type(
     stmt = select(OrganizationOIDCIssuer.issuer_type).where(
         OrganizationOIDCIssuer.issuer_url == issuer_url
     )
-    return session.scalar(stmt)
+    return session.scalar(stmt.execution_options(redact_parameters=True))
 
 
 def find_publisher_by_issuer(

@@ -156,10 +156,9 @@ class TestActiveStatePublisher:
         ActiveStatePublisher.check_claims_existence(signed_claims)
 
         sentry_sdk.capture_message.assert_called_once_with(
-            "JWT for ActiveStatePublisher has unaccounted claims: "
-            "['another-fake-claim', 'fake-claim']"
+            "JWT for ActiveStatePublisher has unaccounted claims"
         )
-        assert scope.fingerprint == ["another-fake-claim", "fake-claim"]
+        assert scope.fingerprint == ["ActiveStatePublisher", "unaccounted-claims"]
 
     @pytest.mark.parametrize(
         ("claim_to_drop", "valid", "error_msg"),

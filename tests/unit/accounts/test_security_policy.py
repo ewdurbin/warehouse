@@ -85,6 +85,14 @@ class TestBasicAuthSecurityPolicy:
         assert pyramid_request.authentication_method == AuthenticationMethod.BASIC_AUTH
         assert_vary("Authorization")
 
+    def test_identity_basic_username_without_password_separator(self, pyramid_request):
+        pyramid_request.matched_route = UPLOAD_ROUTE
+        pyramid_request.headers["Authorization"] = "Basic dXNlcg=="
+
+        assert (
+            security_policy.BasicAuthSecurityPolicy().identity(pyramid_request) is None
+        )
+
     def test_identity_credentials_fail(self, pyramid_request, vary_spies, mocker):
         assert_vary = vary_spies(pyramid_request)
         pyramid_request.matched_route = UPLOAD_ROUTE
