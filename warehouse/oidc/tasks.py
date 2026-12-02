@@ -15,6 +15,8 @@ from warehouse.email import (
 )
 from warehouse.events.tags import EventTag
 from warehouse.macaroons.models import Macaroon
+from warehouse.oidc.jwt_claims import MAX_LIFETIME
+from warehouse.oidc.jwt_registry import PublisherJWT
 from warehouse.oidc.models import OIDCPublisher, PendingOIDCPublisher
 from warehouse.packaging.models import File, Project, Release
 
@@ -105,6 +107,20 @@ def delete_expired_oidc_macaroons(request: Request) -> None:
     request.metrics.gauge(
         "warehouse.oidc.expired_oidc_tokens_deleted",
         result.rowcount,
+    )
+
+
+@tasks.task(ignore_result=True, acks_late=True)
+def delete_expired_publisher_jwts(request: Request) -> None:
+    # A fast cleanup worker must leave slower verifiers time to finish.
+    cutoff = datetime.now(UTC) - timedelta(seconds=MAX_LIFETIME)
+    result = request.db.execute(
+        delete(PublisherJWT)
+        .where(PublisherJWT.expires_at <= cutoff)
+        .execution_options(synchronize_session=False)
+    )
+    request.metrics.gauge(
+        "warehouse.oidc.expired_publisher_jwts_deleted", result.rowcount
     )
 
 

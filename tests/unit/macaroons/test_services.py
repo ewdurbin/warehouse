@@ -14,6 +14,7 @@ import sqlalchemy.exc
 
 from pymacaroons.exceptions import MacaroonDeserializationException
 from pymacaroons.serializers.binary_serializer import BinarySerializer
+from pymacaroons.utils import sign_first_party_caveat
 from sqlalchemy.orm import Session
 
 from warehouse.admin.flags import AdminFlag, AdminFlagValue
@@ -24,6 +25,139 @@ from warehouse.macaroons.models import Macaroon
 from ...common.db import Session as FactorySession
 from ...common.db.accounts import UserFactory
 from ...common.db.oidc import GitHubPublisherFactory
+
+
+def test_one_complete_v2_macaroon():
+    macaroon = pymacaroons.Macaroon(
+        location="local",
+        identifier="local-id",
+        key="local-test",
+        version=pymacaroons.MACAROON_V2,
+    )
+    raw = BinarySerializer().serialize_raw(macaroon)
+    encoded = base64.urlsafe_b64encode(raw).decode()
+    for text in (encoded, encoded.rstrip("=")):
+        assert (
+            services.deserialize_raw_macaroon(f"pypi-{text}").signature
+            == macaroon.signature
+        )
+
+    # Repeating the same signature also defeats a check of the last bytes alone.
+    repeated = base64.urlsafe_b64encode(raw + raw).decode()
+    for invalid in (repeated, encoded + ",", encoded + " Bearer " + encoded):
+        with pytest.raises(services.InvalidMacaroonError):
+            services.deserialize_raw_macaroon(f"pypi-{invalid}")
+
+
+def test_binary_location_fails_before_the_dependency_decodes_it():
+    token = pymacaroons.Macaroon(
+        location="marker", identifier="id", key="local", version=pymacaroons.MACAROON_V2
+    )
+    raw = BinarySerializer().serialize_raw(token).replace(b"marker", b"mark\xffr")
+    serialized = "pypi-" + base64.urlsafe_b64encode(raw).decode()
+    with pytest.raises(services.InvalidMacaroonError, match="location"):
+        services.deserialize_raw_macaroon(serialized, for_burn=True)
+    with pytest.raises(services.InvalidMacaroonError, match="malformed macaroon"):
+        services.deserialize_raw_macaroon(serialized)
+
+
+def test_operational_packet_failure_propagates(mocker):
+    token = pymacaroons.Macaroon(
+        identifier="id", key="local", version=pymacaroons.MACAROON_V2
+    )
+    failure = ValueError("decoder unavailable")
+    mocker.patch.object(BinarySerializer, "_parse_packet_v2", side_effect=failure)
+    with pytest.raises(ValueError, match="decoder unavailable") as caught:
+        services.deserialize_raw_macaroon("pypi-" + token.serialize(), for_burn=True)
+    assert caught.value is failure
+    with pytest.raises(services.InvalidMacaroonError) as denied:
+        services.deserialize_raw_macaroon("pypi-" + token.serialize())
+    assert denied.value.__context__ is None
+
+
+@pytest.mark.parametrize("body", [b"000avid x\n", b"0009cl x\n"])
+def test_v1_caveat_fields_require_a_preceding_caveat(body):
+    body += b"002fsignature " + b"0" * 32 + b"\n"
+    token = "pypi-" + base64.urlsafe_b64encode(body).decode()
+    with pytest.raises(services.InvalidMacaroonError):
+        services.deserialize_raw_macaroon(token)
+
+
+@pytest.mark.parametrize("encoded", [" ", "abc!", "local\u00ff"])
+def test_malformed_transport_is_an_invalid_macaroon(encoded):
+    with pytest.raises(services.InvalidMacaroonError):
+        services.deserialize_raw_macaroon("pypi-" + encoded)
+
+
+def test_complete_legacy_macaroon_round_trips():
+    macaroon = pymacaroons.Macaroon(
+        location="local", identifier="id", key="test", version=pymacaroons.MACAROON_V1
+    )
+    macaroon.add_first_party_caveat("test")
+    token = "pypi-" + macaroon.serialize()
+    assert services.deserialize_raw_macaroon(token).serialize() == macaroon.serialize()
+
+
+@pytest.mark.parametrize("prefix", [b"0000", b"0004", b"ffff", b"gggg"])
+def test_v1_packet_length_bounds(prefix):
+    token = "pypi-" + base64.urlsafe_b64encode(prefix + b"id value\n").decode()
+    with pytest.raises(services.InvalidMacaroonError):
+        services.deserialize_raw_macaroon(token)
+
+
+@pytest.mark.parametrize(("value", "length"), [(6, False), (32, True)])
+def test_v2_packet_uint64_bounds(value, length):
+    serializer = services._WholeMacaroonSerializer()
+    prefix = b"\x06" if length else b""
+    suffix = b"0" * 32 if length else b"\x20" + b"0" * 32
+    start = bytes([value | 0x80])
+    allowed = prefix + start + b"\x80" * 8 + b"\x00" + suffix
+    assert serializer._parse_packet_v2(allowed)[1].field_type == 6
+    for overflow in (b"\x80\x00", b"\x02"):
+        invalid = prefix + start + b"\x80" * 8 + overflow + suffix
+        with pytest.raises(ValueError, match="varint"):
+            serializer._parse_packet_v2(invalid)
+        compact = base64.urlsafe_b64encode(b"\x02" + invalid).decode()
+        with pytest.raises(services.InvalidMacaroonError):
+            services.deserialize_raw_macaroon("pypi-" + compact)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"0",
+        b"0z00",
+        b"0009abcd\n",
+        b"0009cid x",
+        b"000acid x\n",
+        b"0010signature x\n",
+        b"002fsignature " + b"x" * 32 + b"\n" + b"0009cid x",
+    ],
+)
+def test_rejects_incomplete_or_misplaced_v1_packets(body):
+    token = "pypi-" + base64.urlsafe_b64encode(body).decode()
+    with pytest.raises(services.InvalidMacaroonError):
+        services.deserialize_raw_macaroon(token)
+
+
+def test_invalid_identifier_discards_credential_bytes():
+    token = pymacaroons.Macaroon(
+        identifier=b"\xffprivate-marker", key="local", version=pymacaroons.MACAROON_V2
+    )
+    with pytest.raises(services.InvalidMacaroonError, match="identifier") as error:
+        services._decode_identifier(token)
+    assert error.value.__cause__ is None
+    assert error.value.__context__ is None
+
+
+def test_malformed_packet_does_not_escape_in_exception_chain():
+    field = b"unknown local-test-marker\n"
+    packet = f"{len(field) + 4:04x}".encode() + field
+    token = "pypi-" + base64.urlsafe_b64encode(packet).decode()
+    with pytest.raises(services.InvalidMacaroonError) as failure:
+        services.deserialize_raw_macaroon(token)
+    assert failure.value.__cause__ is None
+    assert failure.value.__context__ is None
 
 
 def test_database_macaroon_factory(db_request):
@@ -55,6 +189,9 @@ class TestDatabaseMacaroonService:
 
     def test_find_macaroon_missing_macaroon(self, macaroon_service):
         assert macaroon_service.find_macaroon(str(uuid4())) is None
+
+    def test_find_macaroon_urn(self, macaroon_service):
+        assert macaroon_service.find_macaroon(uuid4().urn) is None
 
     def test_find_macaroon(self, user_service, macaroon_service):
         user = UserFactory.create()
@@ -261,30 +398,88 @@ class TestDatabaseMacaroonService:
         _extract_func.assert_called_once_with(None)
 
     @pytest.mark.parametrize(
-        "exception",
+        "error",
         [
-            IndexError,
-            TypeError,
-            UnicodeDecodeError,
-            ValueError,
-            binascii.Error,
-            struct.error,
-            MacaroonDeserializationException,
-            Exception,  # https://github.com/ecordell/pymacaroons/issues/50
+            IndexError(),
+            TypeError(),
+            UnicodeDecodeError("utf8", b"\xff", 0, 1, "bad"),
+            ValueError(),
+            binascii.Error(),
+            struct.error(),
+            RuntimeError(),
+            Exception(),
         ],
     )
-    def test_deserialize_raw_macaroon(self, mocker, exception):
-        raw_macaroon = mocker.sentinel.raw_macaroon
-        mocker.patch.object(
-            services,
-            "_extract_raw_macaroon",
-            autospec=True,
-            return_value=raw_macaroon,
-        )
-        mocker.patch.object(pymacaroons.Macaroon, "deserialize", side_effect=exception)
+    def test_deserializer_failure_surfaces(self, mocker, error):
+        mocker.patch.object(pymacaroons.Macaroon, "deserialize", side_effect=error)
+        with pytest.raises(type(error)) as caught:
+            services.deserialize_raw_macaroon("pypi-local", for_burn=True)
+        assert caught.value is error
+        with pytest.raises(services.InvalidMacaroonError) as denied:
+            services.deserialize_raw_macaroon("pypi-local")
+        assert denied.value.__context__ is None
 
-        with pytest.raises(services.InvalidMacaroonError):
-            services.deserialize_raw_macaroon(raw_macaroon)
+    def test_deserializer_rejects_invalid_input(self, mocker):
+        mocker.patch.object(
+            pymacaroons.Macaroon,
+            "deserialize",
+            side_effect=MacaroonDeserializationException(),
+        )
+        with pytest.raises(services.InvalidMacaroonError) as caught:
+            services.deserialize_raw_macaroon("pypi-local")
+        assert caught.value.__context__ is None
+
+    def test_burn_rejects_binary_caveat_without_retaining_it(
+        self, macaroon_service, user_macaroon
+    ):
+        raw, model = user_macaroon
+        token = services.deserialize_raw_macaroon(raw)
+        predicate = b"\xffprivate-marker"
+        token.caveats.append(
+            pymacaroons.Caveat(caveat_id=predicate, version=token.version)
+        )
+        token.signature = sign_first_party_caveat(
+            binascii.unhexlify(token.signature_bytes), predicate
+        )
+        with pytest.raises(
+            services.InvalidMacaroonError, match="Invalid signature"
+        ) as error:
+            macaroon_service.verify_signature_only("pypi-" + token.serialize())
+        assert error.value.__context__ is None
+        assert macaroon_service.verify_signature_only(raw) == model
+
+    def test_burn_accepts_literal_replacement_character(
+        self, macaroon_service, user_macaroon
+    ):
+        raw, model = user_macaroon
+        token = services.deserialize_raw_macaroon(raw)
+        token.add_first_party_caveat("\ufffd")
+        assert (
+            macaroon_service.verify_signature_only("pypi-" + token.serialize()) == model
+        )
+
+    def test_burn_surfaces_stored_key_codec_error(
+        self, mocker, macaroon_service, user_macaroon
+    ):
+        raw, _ = user_macaroon
+        failure = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "key backend")
+        mocker.patch.object(
+            pymacaroons.verifier, "generate_derived_key", side_effect=failure
+        )
+        with pytest.raises(UnicodeDecodeError) as caught:
+            macaroon_service.verify_signature_only(raw, for_burn=True)
+        assert caught.value is failure
+        with pytest.raises(services.InvalidMacaroonError) as denied:
+            macaroon_service.verify_signature_only(raw)
+        assert denied.value.__context__ is None
+
+    def test_burn_requires_first_party_caveats(self, macaroon_service, user_macaroon):
+        raw, model = user_macaroon
+        token = services.deserialize_raw_macaroon(raw)
+        token.add_third_party_caveat("local", "discharge", "condition")
+        with pytest.raises(services.InvalidMacaroonError, match="Invalid signature"):
+            macaroon_service.verify_signature_only("pypi-" + token.serialize())
+        assert macaroon_service.verify_signature_only(raw) == model
 
     def test_verify_malformed_macaroon(self, macaroon_service):
         with pytest.raises(services.InvalidMacaroonError):
@@ -618,8 +813,22 @@ class TestDatabaseMacaroonService:
         # Replace the DB-side key so that the signature cannot possibly match.
         db_macaroon.key = b"banana"
 
-        with pytest.raises(services.InvalidMacaroonError, match="Invalid signature"):
+        with pytest.raises(
+            services.InvalidMacaroonError, match="Invalid signature"
+        ) as error:
             macaroon_service.verify_signature_only(raw_macaroon)
+        assert error.value.__context__ is None
+        assert error.value.__cause__ is None
+
+    def test_verify_signature_only_unsupported_version(self, macaroon_service):
+        macaroon = pymacaroons.Macaroon(
+            identifier=str(uuid4()),
+            key=b"fake key",
+            version=pymacaroons.MACAROON_V1,
+        )
+
+        with pytest.raises(services.InvalidMacaroonError, match="unsupported macaroon"):
+            macaroon_service.verify_signature_only(f"pypi-{macaroon.serialize()}")
 
     def test_verify_signature_only_invalid_identifier(self, macaroon_service):
         macaroon = pymacaroons.Macaroon(
@@ -633,6 +842,15 @@ class TestDatabaseMacaroonService:
             services.InvalidMacaroonError, match="malformed macaroon identifier"
         ):
             macaroon_service.verify_signature_only(f"pypi-{macaroon.serialize()}")
+
+    def test_revoke_publisher_macaroon(self, macaroon_service):
+        publisher = GitHubPublisherFactory()
+        _, token = macaroon_service.create_macaroon(
+            "example.org", "local trial", [], oidc_publisher_id=str(publisher.id)
+        )
+        assert not macaroon_service.revoke_publisher_macaroon(token.id, uuid4())
+        assert macaroon_service.revoke_publisher_macaroon(token.id, publisher.id)
+        assert not macaroon_service.revoke_publisher_macaroon(token.id, publisher.id)
 
     def test_delete_macaroon(self, user_service, macaroon_service):
         user = UserFactory.create()

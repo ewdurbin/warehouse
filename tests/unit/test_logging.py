@@ -59,6 +59,28 @@ class TestIncludeme:
             }
         assert config["loggers"]["datadog.dogstatsd"] == {"level": "ERROR"}
 
+    @pytest.mark.parametrize(
+        ("level", "kms_id", "expected"),
+        [
+            ("DEBUG", "local-key", logging.INFO),
+            (logging.NOTSET, "local-key", logging.INFO),
+            ("ERROR", "local-key", logging.ERROR),
+            ("DEBUG", None, None),
+        ],
+    )
+    def test_kms_sdk_log_level(self, pyramid_config, mocker, level, kms_id, expected):
+        settings = pyramid_config.registry.settings
+        settings["logging.level"] = level
+        if kms_id:
+            settings["warehouse.jwt.kms_key_id"] = kms_id
+        dict_config, _ = _includeme(pyramid_config, mocker, Environment.production)
+        config = dict_config.call_args.args[0]
+        assert config["root"]["level"] == level
+        if expected is None:
+            assert "botocore" not in config["loggers"]
+        else:
+            assert config["loggers"]["botocore"] == {"level": expected}
+
     def test_structlog_configure_chain(self, pyramid_config, mocker):
         _, configure = _includeme(pyramid_config, mocker, Environment.production)
 
@@ -270,6 +292,47 @@ class TestGunicornLogger:
         assert record.__dict__["request.id"] == "a-request-id"
         assert record.rpc_method is None
         assert record.rpc_args is None
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/_/oidc/mint-token",
+            "/_/oidc/github/mint-token",
+            "/_/oidc/burn-token",
+            "/legacy/",
+        ],
+    )
+    def test_credential_endpoints_hide_query(self, path, gunicorn_cfg, access_records):
+        logger = wlogging.GunicornLogger(gunicorn_cfg)
+        query = "token=example-credential"
+        environ = self._environ() | {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": path,
+            "QUERY_STRING": query,
+            "RAW_URI": f"{path}?{query}",
+            "HTTP_REFERER": f"http://localhost{path}?{query}",
+        }
+        logger.access(
+            SimpleNamespace(status=400, sent=0),
+            None,
+            environ,
+            timedelta(milliseconds=1),
+        )
+
+        (record,) = access_records
+        assert record.path == path
+        assert record.raw_uri == path
+        assert not record.query
+        assert not record.referrer
+
+    def test_burn_access_log_without_raw_uri(self, gunicorn_cfg, access_records):
+        logger = wlogging.GunicornLogger(gunicorn_cfg)
+        environ = self._environ() | {"PATH_INFO": "/_/oidc/burn-token"}
+        del environ["RAW_URI"]
+        logger.access(SimpleNamespace(status=202), None, environ, timedelta(0))
+        (record,) = access_records
+        assert record.raw_uri is None
+        assert record.referrer is None
 
     def test_access_emits_xmlrpc_call(self, gunicorn_cfg, access_records):
         logger = wlogging.GunicornLogger(gunicorn_cfg)

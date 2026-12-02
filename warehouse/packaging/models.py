@@ -478,6 +478,13 @@ class Project(SitemapMixin, HasEvents, HasObservations, db.Model):
         except NoResultFound:
             raise KeyError from None
 
+    def allows_publisher_upload(self, *, blocked_user):
+        return not blocked_user and self.lifecycle_status not in (
+            LifecycleStatus.Archived,
+            LifecycleStatus.ArchivedNoindex,
+            LifecycleStatus.QuarantineEnter,
+        )
+
     def __acl__(self):
         session = orm_session_from_obj(self)
         acls = [
@@ -578,11 +585,11 @@ class Project(SitemapMixin, HasEvents, HasObservations, db.Model):
             )
             permissions |= {(role.user, "Administer") for role in org_query.all()}
 
-        if self.lifecycle_status not in [
-            LifecycleStatus.Archived,
-            LifecycleStatus.ArchivedNoindex,
-            LifecycleStatus.QuarantineEnter,
-        ] and not any(user.is_frozen or not user.is_active for user, _ in permissions):
+        if self.allows_publisher_upload(
+            blocked_user=any(
+                user.is_frozen or not user.is_active for user, _ in permissions
+            )
+        ):
             # The project has zero or more OIDC publishers registered to it,
             # each of which serves as an identity with the ability to upload releases
             # (only if the project is not archived or quarantined, and no user

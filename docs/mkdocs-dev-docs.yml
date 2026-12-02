@@ -111,6 +111,7 @@ nav:
   - Working on Warehouse:
       - Development Database: development/development-database.md
       - Database Migrations: development/database-migrations.md
+      - Trusted Publisher upload JWT trial: development/trusted-publisher-jwt-trial.md
       - Logging: development/logging.md
       - Email: development/email.md
       - Frontend: development/frontend.md

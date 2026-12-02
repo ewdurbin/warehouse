@@ -77,6 +77,9 @@ serve: .state/docker-build ## Start Warehouse and its dependencies
 	$(MAKE) .state/search-indexed
 	docker compose up --remove-orphans
 
+serve-jwt: export COMPOSE_FILE := $(or $(COMPOSE_FILE),docker-compose.yml):docker-compose.jwt.yml
+serve-jwt: serve ## Start Warehouse with a local KMS for Trusted Publisher JWTs
+
 debug: .state/docker-build-base ## Start the web service in debug mode
 	docker compose run --rm --service-ports web
 
@@ -290,4 +293,4 @@ codeql-test: .state/codeql-packs ## Run custom CodeQL query tests
 codeql-clean: ## Remove CodeQL-generated files
 	rm -rf dev/codeql .state/codeql-db .state/codeql-packs .state/codeql-cli
 
-.PHONY: help build serve resetdb initdb shell dbshell tests dev-docs user-docs deps deps_upgrade_all deps_upgrade_project clean purge debug stop compile-pot runmigrations checkdb codeql codeql-db codeql-rebuild codeql-analyze codeql-test codeql-clean patch
+.PHONY: help build serve serve-jwt resetdb initdb shell dbshell tests dev-docs user-docs deps deps_upgrade_all deps_upgrade_project clean purge debug stop compile-pot runmigrations checkdb codeql codeql-db codeql-rebuild codeql-analyze codeql-test codeql-clean patch
