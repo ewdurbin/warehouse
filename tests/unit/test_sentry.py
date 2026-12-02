@@ -87,7 +87,10 @@ def test_burn_error_reports_traceback_without_credential(credential):
             app.post_json(
                 "/_/oidc/burn-token",
                 {"token": credential},
-                headers={"Referer": f"https://runner.invalid/?token={credential}"},
+                headers={
+                    "Referer": f"https://runner.invalid/?token={credential}",
+                    "X-Forwarded-Authorization": f"Bearer {credential}",
+                },
             )
 
     (event,) = [event for envelope in envelopes if (event := envelope.get_event())]
