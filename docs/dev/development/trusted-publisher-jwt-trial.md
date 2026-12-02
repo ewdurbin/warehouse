@@ -1,5 +1,9 @@
 # Trusted Publisher upload JWT trial
 
+Run `make serve-jwt` to use the local KMS emulator. The
+[local signing guide](getting-started.md#local-jwt-signing) includes a
+repeatable upload and revocation example that needs no cloud account.
+
 A Trusted Publisher can request a Warehouse upload JWT by including
 `"token_format": "jwt"` alongside its provider assertion in the JSON body of
 `POST /_/oidc/mint-token`. On success, `token` is the credential and `expires`
