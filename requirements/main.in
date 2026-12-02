@@ -47,6 +47,7 @@ platformdirs>=4.14.7
 premailer
 psycopg[binary]
 pydantic
+pyOpenSSL
 pyqrcode-binary
 pyramid>=2.0
 pymacaroons
