@@ -143,6 +143,9 @@ class JWTSecurityPolicy:
         # The request may already have loaded the project, its publishers, or its
         # owners. Read the ACL with a fresh identity map on the request transaction
         # so revocations, freezes, and new memberships are visible here.
+        # The separate ACL session sees SQL writes, including pending changes
+        # from this request once its unit of work has been flushed.
+        request.db.flush()  # ast-grep-ignore: db-flush -- share pending ACL edits
         with Session(
             bind=request.db.connection(), join_transaction_mode="rollback_only"
         ) as acl_db:

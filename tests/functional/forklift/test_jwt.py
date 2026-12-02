@@ -18,6 +18,7 @@ import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa, utils
 from jwt.utils import base64url_encode
+from pyramid.request import Request
 from sqlalchemy import select
 
 from tests.common.constants import (
@@ -41,6 +42,7 @@ from tests.common.db.organizations import (
 from tests.common.db.packaging import ProjectFactory, RoleFactory
 from tests.conftest import _make_webtest, get_app_config
 from warehouse.admin.flags import AdminFlag, AdminFlagValue
+from warehouse.authnz import Permissions
 from warehouse.events.tags import EventTag
 from warehouse.jwt.models import IssuedJWT
 from warehouse.oidc.services import OIDCPublisherService
@@ -314,6 +316,25 @@ def test_permission_wide_upload_follows_live_membership(
     unrelated = ProjectFactory(name="unrelatedproject")
     upload(webtest, credential, name=unrelated.name, version="1.0.0", status=403)
     assert len(first.releases) == len(second.releases) == 1
+
+
+def test_upload_checks_pending_publisher_removal(
+    webtest, publisher, upstream_key, monkeypatch
+):
+    credential = exchange(webtest, upstream_key)["token"]
+    has_permission = Request.has_permission
+    initial_grants = []
+
+    def remove_link(request, permission, context=None):
+        assert permission == Permissions.ProjectsUpload
+        assert not has_permission(request, Permissions.AccountManage, context)
+        initial_grants.append(bool(has_permission(request, permission, context)))
+        context.oidc_publishers.remove(request.identity.publisher)
+        return has_permission(request, permission, context)
+
+    monkeypatch.setattr(Request, "has_permission", remove_link)
+    upload(webtest, credential, status=403)
+    assert initial_grants == [True]
 
 
 @pytest.mark.parametrize("scheme", ["Basic", "Token"])
