@@ -95,8 +95,8 @@ def before_send(event, hint):
         request = event.get("request", {})
         request.pop("data", None)
         request.pop("query_string", None)
-        # The referring page can carry credentials in its query string.
-        request.get("headers", {}).pop("Referer", None)
+        # A proxy may forward the credential under another header name.
+        request.pop("headers", None)
         # Redis records the replay key, including the signed assertion identifier.
         for crumb in event.get("breadcrumbs", {}).get("values", []):
             if crumb.get("category") == "redis":

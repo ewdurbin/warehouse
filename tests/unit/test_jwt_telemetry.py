@@ -75,6 +75,7 @@ def test_service_failure_keeps_traceback_private(route, view, monkeypatch):
                 {"token": credential, "token_format": "jwt"},
                 headers={
                     "Authorization": f"Bearer {credential}",
+                    "X-Forwarded-Authorization": f"Bearer {credential}",
                     "Referer": f"https://runner.invalid/?token={credential}",
                 },
             )
