@@ -15,6 +15,7 @@ import jwt
 import pytest
 
 from cryptography.hazmat.primitives.asymmetric import rsa
+from pyramid.request import Request
 from sqlalchemy import select
 
 from tests.common.constants import (
@@ -280,6 +281,25 @@ def test_permission_wide_upload_follows_live_membership(
     unrelated = ProjectFactory(name="unrelatedproject")
     upload(webtest, credential, name=unrelated.name, version="1.0.0", status=403)
     assert len(first.releases) == len(second.releases) == 1
+
+
+def test_upload_checks_pending_publisher_removal(
+    webtest, publisher, upstream_key, monkeypatch
+):
+    credential = exchange(webtest, upstream_key)["token"]
+    has_permission = Request.has_permission
+    initial_grants = []
+
+    def remove_link(request, permission, context=None):
+        assert permission == Permissions.ProjectsUpload
+        assert not has_permission(request, Permissions.AccountManage, context)
+        initial_grants.append(bool(has_permission(request, permission, context)))
+        context.oidc_publishers.remove(request.identity.publisher)
+        return has_permission(request, permission, context)
+
+    monkeypatch.setattr(Request, "has_permission", remove_link)
+    upload(webtest, credential, status=403)
+    assert initial_grants == [True]
 
 
 @pytest.mark.parametrize("scheme", ["Basic", "Token"])

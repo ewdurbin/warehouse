@@ -101,6 +101,9 @@ def project_permits(request, subject, context, permission):
             verified_primary, actor.totp_secret.is_not(None) | actor.webauthn.any()
         )
     # Share the request's transaction (including its writes), not its identity map.
+    # The separate ACL session sees SQL writes, including pending changes
+    # from this request once its unit of work has been flushed.
+    request.db.flush()  # ast-grep-ignore: db-flush -- share pending ACL edits
     with Session(
         bind=request.db.connection(), join_transaction_mode="rollback_only"
     ) as db:
