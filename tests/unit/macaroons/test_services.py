@@ -843,6 +843,15 @@ class TestDatabaseMacaroonService:
         ):
             macaroon_service.verify_signature_only(f"pypi-{macaroon.serialize()}")
 
+    def test_revoke_publisher_macaroon(self, macaroon_service):
+        publisher = GitHubPublisherFactory()
+        _, token = macaroon_service.create_macaroon(
+            "example.org", "local trial", [], oidc_publisher_id=str(publisher.id)
+        )
+        assert not macaroon_service.revoke_publisher_macaroon(token.id, uuid4())
+        assert macaroon_service.revoke_publisher_macaroon(token.id, publisher.id)
+        assert not macaroon_service.revoke_publisher_macaroon(token.id, publisher.id)
+
     def test_delete_macaroon(self, user_service, macaroon_service):
         user = UserFactory.create()
         _, macaroon = macaroon_service.create_macaroon(

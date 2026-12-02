@@ -1575,33 +1575,29 @@ def test_burn_oidc_issued_token_invalid_payload(pyramid_request, payload, metric
     )
 
 
-def test_burn_oidc_issued_token_invalid_macaroon(
-    mocker, pyramid_request, pyramid_services
-):
+def test_burn_oidc_issued_token_invalid_macaroon(mocker, db_request, pyramid_services):
     macaroon_service = mocker.create_autospec(DatabaseMacaroonService, instance=True)
     macaroon_service.verify_signature_only.side_effect = views.InvalidMacaroonError
     pyramid_services.register_service(macaroon_service, IMacaroonService, None, name="")
-    find_service = mocker.spy(pyramid_request, "find_service")
+    find_service = mocker.spy(db_request, "find_service")
 
-    pyramid_request.body = json.dumps({"token": "invalid-macaroon"})
+    db_request.body = json.dumps({"token": "invalid-macaroon"})
 
-    response = views.burn_oidc_issued_token(pyramid_request)
+    response = views.burn_oidc_issued_token(db_request)
 
-    assert pyramid_request.response.status_code == http.HTTPStatus.ACCEPTED
+    assert db_request.response.status_code == http.HTTPStatus.ACCEPTED
     assert response == {"message": "Accepted", "errors": []}
     find_service.assert_called_once_with(IMacaroonService, context=None)
     macaroon_service.verify_signature_only.assert_called_once_with(
         "invalid-macaroon", for_burn=True
     )
-    pyramid_request.metrics.increment.assert_called_once_with(
+    db_request.metrics.increment.assert_called_once_with(
         "warehouse.oidc.burn_oidc_issued_token",
         tags=["status:failure", "failure_reason:invalid_macaroon"],
     )
 
 
-def test_burn_oidc_issued_token_user_macaroon(
-    mocker, pyramid_request, pyramid_services
-):
+def test_burn_oidc_issued_token_user_macaroon(mocker, db_request, pyramid_services):
     user = UserFactory.build(username="fakeuser")
     macaroon = MacaroonFactory.build(id=uuid.uuid4(), user=user, oidc_publisher=None)
     macaroon_service = mocker.create_autospec(DatabaseMacaroonService, instance=True)
@@ -1611,26 +1607,39 @@ def test_burn_oidc_issued_token_user_macaroon(
         views.sentry_sdk, "capture_message", autospec=True
     )
 
-    pyramid_request.body = json.dumps({"token": "user-macaroon"})
+    db_request.body = json.dumps({"token": "user-macaroon"})
 
-    response = views.burn_oidc_issued_token(pyramid_request)
+    response = views.burn_oidc_issued_token(db_request)
 
-    assert pyramid_request.response.status_code == http.HTTPStatus.ACCEPTED
+    assert db_request.response.status_code == http.HTTPStatus.ACCEPTED
     assert response == {"message": "Accepted", "errors": []}
     macaroon_service.verify_signature_only.assert_called_once_with(
         "user-macaroon", for_burn=True
     )
-    macaroon_service.delete_macaroon.assert_not_called()
+    macaroon_service.revoke_publisher_macaroon.assert_not_called()
     capture_message.assert_called_once_with(
         "Tried to burn an API token corresponding to a user: 'fakeuser'"
     )
-    pyramid_request.metrics.increment.assert_called_once_with(
+    db_request.metrics.increment.assert_called_once_with(
         "warehouse.oidc.burn_oidc_issued_token",
         tags=["status:failure", "failure_reason:not_oidc_publisher"],
     )
 
 
-def test_burn_oidc_issued_token_success(mocker, db_request, pyramid_services):
+def test_doomed_macaroon_burn_surfaces_maintenance(
+    mocker, db_request, pyramid_services
+):
+    service = mocker.create_autospec(DatabaseMacaroonService, instance=True)
+    pyramid_services.register_service(service, IMacaroonService, None, name="")
+    db_request.body = json.dumps({"token": "invalid-macaroon"})
+    db_request.tm.doom()
+    with pytest.raises(views.HTTPServiceUnavailable):
+        views.burn_oidc_issued_token(db_request)
+    service.verify_signature_only.assert_not_called()
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_burn_oidc_issued_token_success(mocker, db_request, pyramid_services, revoked):
     project = ProjectFactory.create()
     publisher = GitHubPublisherFactory()
     publisher.projects = [project]
@@ -1641,6 +1650,7 @@ def test_burn_oidc_issued_token_success(mocker, db_request, pyramid_services):
         id=macaroon_id, oidc_publisher=publisher, user=None
     )
     macaroon_service = mocker.create_autospec(DatabaseMacaroonService, instance=True)
+    macaroon_service.revoke_publisher_macaroon.return_value = revoked
     macaroon_service.verify_signature_only.return_value = macaroon
     pyramid_services.register_service(macaroon_service, IMacaroonService, None, name="")
     find_service = mocker.spy(db_request, "find_service")
@@ -1655,7 +1665,19 @@ def test_burn_oidc_issued_token_success(mocker, db_request, pyramid_services):
     macaroon_service.verify_signature_only.assert_called_once_with(
         "oidc-macaroon", for_burn=True
     )
-    macaroon_service.delete_macaroon.assert_called_once_with(str(macaroon_id))
+    macaroon_service.revoke_publisher_macaroon.assert_called_once_with(
+        macaroon_id, publisher.id
+    )
+    if not revoked:
+        assert (
+            project.events.where(
+                Project.Event.tag == EventTag.Project.ShortLivedAPITokenRevoked
+            ).count()
+            == 0
+        )
+        db_request.metrics.increment.assert_not_called()
+        return
+
     db_request.metrics.increment.assert_called_once_with(
         "warehouse.oidc.burn_oidc_issued_token",
         tags=["status:success", "publisher_name:GitHub"],
