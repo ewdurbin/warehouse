@@ -111,6 +111,7 @@ def test_credential_route_exception_is_reported_safely(route, path, view):
                 {"token": token},
                 headers={
                     "Authorization": f"Bearer {token}",
+                    "X-Forwarded-Authorization": f"Bearer {token}",
                     "Referer": f"https://runner.invalid/?token={token}",
                 },
             )
