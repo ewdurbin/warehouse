@@ -4888,7 +4888,7 @@ class TestFileUpload:
             RoleFactory.create(user=identity, project=project)
         else:
             publisher = GitHubPublisherFactory.create(projects=[project])
-            claims = {"sha": "somesha"}
+            claims = {"sha": "a1" * 20}
             identity = PublisherTokenContext(publisher, SignedClaims(claims))
             db_request.oidc_publisher = identity.publisher
             db_request.oidc_claims = identity.claims
@@ -4998,7 +4998,7 @@ class TestFileUpload:
             ),
             "canonical_version": release.canonical_version,
             "publisher_url": (
-                f"{identity.publisher.publisher_url()}/commit/somesha"
+                f"{identity.publisher.publisher_url()}/commit/{'a1' * 20}"
                 if not test_with_user
                 else None
             ),
@@ -5012,7 +5012,7 @@ class TestFileUpload:
             ),
             "canonical_version": release.canonical_version,
             "publisher_url": (
-                f"{identity.publisher.publisher_url()}/commit/somesha"
+                f"{identity.publisher.publisher_url()}/commit/{'a1' * 20}"
                 if not test_with_user
                 else None
             ),
@@ -5207,7 +5207,7 @@ class TestFileUpload:
         publisher = GitHubPublisherFactory.create(projects=[project])
         publisher.repository_owner = "foo"
         publisher.repository_name = "bar"
-        claims = {"sha": "somesha"}
+        claims = {"sha": "a1" * 20}
         identity = PublisherTokenContext(publisher, SignedClaims(claims))
         db_request.oidc_publisher = identity.publisher
         db_request.oidc_claims = identity.claims
@@ -5276,7 +5276,7 @@ class TestFileUpload:
         publisher = GitHubPublisherFactory.create(projects=[project])
         publisher.repository_owner = "foo"
         publisher.repository_name = "bar"
-        claims = {"sha": "somesha"}
+        claims = {"sha": "a1" * 20}
         identity = PublisherTokenContext(publisher, SignedClaims(claims))
         db_request.oidc_publisher = identity.publisher
         db_request.oidc_claims = identity.claims
@@ -5365,7 +5365,7 @@ class TestFileUpload:
         publisher = GitHubPublisherFactory.create(projects=[project])
         publisher.repository_owner = "foo"
         publisher.repository_name = repo_name
-        claims = {"sha": "somesha"}
+        claims = {"sha": "a1" * 20}
         identity = PublisherTokenContext(publisher, SignedClaims(claims))
         db_request.oidc_publisher = identity.publisher
         db_request.oidc_claims = identity.claims
@@ -5460,7 +5460,7 @@ class TestFileUpload:
             repository_owner="foo",
             repository_name="my_new_repo",
         )
-        claims = {"sha": "somesha"}
+        claims = {"sha": "a1" * 20}
         identity = PublisherTokenContext(publisher, SignedClaims(claims))
         db_request.oidc_publisher = identity.publisher
         db_request.oidc_claims = identity.claims
@@ -5544,7 +5544,7 @@ class TestFileUpload:
         publisher = GitHubPublisherFactory.create(projects=[project])
         publisher.repository_owner = "foo"
         publisher.repository_name = "bar"
-        claims = {"sha": "somesha"}
+        claims = {"sha": "a1" * 20}
         identity = PublisherTokenContext(publisher, SignedClaims(claims))
         db_request.oidc_publisher = identity.publisher
         db_request.oidc_claims = identity.claims
@@ -6190,7 +6190,7 @@ class TestFileUpload:
             )
             identity = UserContext(maintainer, macaroon)
         else:
-            claims = {"sha": "somesha"}
+            claims = {"sha": "a1" * 20}
             identity = PublisherTokenContext(publisher, SignedClaims(claims))
             db_request.oidc_publisher = identity.publisher
             db_request.oidc_claims = identity.claims

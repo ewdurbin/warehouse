@@ -21,6 +21,9 @@ from warehouse.oidc.models._core import (
     PendingOIDCPublisher,
     check_claim_binary,
     check_existing_jti,
+    lookup_text,
+    provenance_commit,
+    provenance_text,
 )
 from warehouse.oidc.urls import verify_url_from_reference
 
@@ -88,16 +91,15 @@ def _check_job_workflow_ref(
     # (such as creating a GitHub deployment tied to a specific commit SHA), where
     # a workflow triggered by that deployment will have an empty `ref` claim, and
     # the `job_workflow_ref` claim will use the `sha` claim instead.
-    ref = all_signed_claims.get("ref")
-    sha = all_signed_claims.get("sha")
+    ref = provenance_text(all_signed_claims, "ref")
+    sha = provenance_text(all_signed_claims, "sha")
     if not (ref or sha):
         raise InvalidPublisherError("The ref and sha claims are empty")
 
     expected = {f"{ground_truth}@{_ref}" for _ref in [ref, sha] if _ref}
     if signed_claim not in expected:
         raise InvalidPublisherError(
-            "The job_workflow_ref claim does not match, expecting one of "
-            f"{sorted(expected)!r}, got {signed_claim!r}"
+            "The job_workflow_ref claim does not match the registered workflow"
         )
 
     return True
@@ -221,9 +223,9 @@ class GitHubPublisherMixin:
 
     @classmethod
     def lookup_by_claims(cls, session: Session, signed_claims: SignedClaims) -> Self:
-        repository = signed_claims["repository"]
+        repository = lookup_text(signed_claims, "repository")
         repository_owner, repository_name = repository.split("/", 1)
-        job_workflow_ref = signed_claims["job_workflow_ref"]
+        job_workflow_ref = lookup_text(signed_claims, "job_workflow_ref")
         environment = signed_claims.get("environment")
 
         if not (job_workflow_filename := _extract_workflow_filename(job_workflow_ref)):
@@ -234,10 +236,12 @@ class GitHubPublisherMixin:
         query: Query = Query(cls).filter_by(
             repository_name=repository_name,
             repository_owner=repository_owner,
-            repository_owner_id=signed_claims["repository_owner_id"],
+            repository_owner_id=lookup_text(signed_claims, "repository_owner_id"),
             workflow_filename=job_workflow_filename,
         )
-        publishers = query.with_session(session).all()
+        publishers = (
+            query.execution_options(redact_parameters=True).with_session(session).all()
+        )
 
         if publisher := cls._get_publisher_for_environment(publishers, environment):
             return publisher
@@ -275,9 +279,7 @@ class GitHubPublisherMixin:
 
     def publisher_url(self, claims: SignedClaims | None = None) -> str:
         base = self.publisher_base_url
-        sha = claims.get("sha") if claims else None
-
-        if sha:
+        if sha := provenance_commit(claims):
             return f"{base}/commit/{sha}"
         return base
 
@@ -291,7 +293,7 @@ class GitHubPublisherMixin:
 
     def stored_claims(self, claims: SignedClaims | None = None) -> dict:
         claims_obj = claims or SignedClaims({})
-        return {"ref": claims_obj.get("ref"), "sha": claims_obj.get("sha")}
+        return {"ref": claims_obj.get("ref"), "sha": provenance_commit(claims)}
 
     def __str__(self) -> str:
         return self.workflow_filename

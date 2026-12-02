@@ -19,6 +19,7 @@ from warehouse.oidc.models._core import (
     CheckClaimCallable,
     OIDCPublisher,
     PendingOIDCPublisher,
+    lookup_text,
 )
 
 if typing.TYPE_CHECKING:
@@ -143,11 +144,15 @@ class ActiveStatePublisherMixin:
     @classmethod
     def lookup_by_claims(cls, session: Session, signed_claims: SignedClaims) -> Self:
         query: Query = Query(cls).filter_by(
-            organization=signed_claims["organization"],
-            activestate_project_name=signed_claims["project"],
-            actor_id=signed_claims["actor_id"],
+            organization=lookup_text(signed_claims, "organization"),
+            activestate_project_name=lookup_text(signed_claims, "project"),
+            actor_id=lookup_text(signed_claims, "actor_id"),
         )
-        if publisher := query.with_session(session).one_or_none():
+        if (
+            publisher := query.execution_options(redact_parameters=True)
+            .with_session(session)
+            .one_or_none()
+        ):
             return publisher
         raise InvalidPublisherError("Publisher with matching claims was not found")
 

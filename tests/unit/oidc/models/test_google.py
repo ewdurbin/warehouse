@@ -86,10 +86,9 @@ class TestGooglePublisher:
 
         google.GooglePublisher.check_claims_existence(signed_claims)
         sentry_sdk.capture_message.assert_called_once_with(
-            "JWT for GooglePublisher has unaccounted claims: "
-            "['another-fake-claim', 'fake-claim']"
+            "JWT for GooglePublisher has unaccounted claims"
         )
-        assert scope.fingerprint == ["another-fake-claim", "fake-claim"]
+        assert scope.fingerprint == ["GooglePublisher", "unaccounted-claims"]
 
     @pytest.mark.parametrize(
         "missing",
@@ -117,7 +116,14 @@ class TestGooglePublisher:
 
     @pytest.mark.parametrize(
         ("email_verified", "valid"),
-        [(False, False), ("truthy-but-not-bool", False), ("", False), (True, True)],
+        [
+            (False, False),
+            (1, False),
+            (1.0, False),
+            ("truthy-but-not-bool", False),
+            ("", False),
+            (True, True),
+        ],
     )
     def test_google_publisher_email_verified(self, mocker, email_verified, valid):
         publisher = google.GooglePublisher(

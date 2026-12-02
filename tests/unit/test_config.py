@@ -10,6 +10,7 @@ import pytest
 
 from pyramid import renderers
 from pyramid.authorization import ACLHelper, Authenticated
+from pyramid.exceptions import ConfigurationError
 from pyramid.tweens import EXCVIEW
 
 from warehouse import config
@@ -241,7 +242,24 @@ def test_json_dumps_with_newline():
         ({"my settings": "the settings value"}, config.Environment.development),
     ],
 )
-def test_configure(monkeypatch, mocker, settings, environment):
+@pytest.mark.parametrize(
+    "jwt_environment",
+    [
+        {},
+        {
+            "JWT_ISSUER": "https://warehouse.example",
+            "JWT_UPLOAD_AUDIENCE": "https://warehouse.example/upload",
+            "JWT_API_AUDIENCE": "https://warehouse.example/api",
+            "JWT_SIGNING_KEY_ID": "current",
+            "JWT_KMS_KEY_ID": "alias/pypi-access",
+            "JWT_VERIFICATION_KEYS": '{"current": "PEM public key"}',
+        },
+    ],
+)
+def test_configure(monkeypatch, mocker, settings, environment, jwt_environment):
+    # Assembling configuration should not create OS-managed app directories here.
+    mocker.patch.object(config.platformdirs, "user_data_dir")
+    mocker.patch.object(config.platformdirs, "user_cache_dir")
     json_renderer_cls = mocker.patch.object(
         renderers,
         "JSON",
@@ -265,6 +283,7 @@ def test_configure(monkeypatch, mocker, settings, environment):
                 config.Environment.production: "production",
             }[environment],
             "GCLOUD_SERVICE_JSON": "e30=",
+            **jwt_environment,
         },
     )
 
@@ -405,6 +424,18 @@ def test_configure(monkeypatch, mocker, settings, environment):
             }
         )
 
+    if jwt_environment:
+        expected_settings.update(
+            {
+                "warehouse.jwt.issuer": "https://warehouse.example",
+                "warehouse.jwt.upload_audience": "https://warehouse.example/upload",
+                "warehouse.jwt.api_audience": "https://warehouse.example/api",
+                "warehouse.jwt.signing_key_id": "current",
+                "warehouse.jwt.kms_key_id": "alias/pypi-access",
+                "warehouse.jwt.verification_keys": {"current": "PEM public key"},
+            }
+        )
+
     if settings is not None:
         expected_settings.update(settings)
 
@@ -464,6 +495,7 @@ def test_configure(monkeypatch, mocker, settings, environment):
             mocker.call(".email"),
             mocker.call(".accounts"),
             mocker.call(".macaroons"),
+            mocker.call(".jwt"),
             mocker.call(".oidc"),
             mocker.call(".attestations"),
             mocker.call(".manage"),
@@ -780,3 +812,17 @@ def test_root_factory_permissions(principal, allowed, permission):
         allowed = allowed | account_permissions
     result = ACLHelper().permits(config.RootFactory(None), principals, permission)
     assert bool(result) == (permission in allowed)
+
+
+def test_invalid_jwt_keyring_syntax_discards_input():
+    with pytest.raises(ConfigurationError, match="Invalid JSON") as error:
+        config._parse_jwt_verification_keys('{"retiring":"private marker",}')
+    assert error.value.__context__ is None
+
+
+def test_duplicate_jwt_verification_key_id(monkeypatch):
+    monkeypatch.setenv(
+        "JWT_VERIFICATION_KEYS", r'{"current":"first","\u0063urrent":"second"}'
+    )
+    with pytest.raises(ConfigurationError, match="Duplicate key ID"):
+        config.configure()

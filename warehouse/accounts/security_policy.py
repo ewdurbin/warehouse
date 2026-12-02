@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from pyramid.authentication import (
-    SessionAuthenticationHelper,
-    extract_http_basic_credentials,
-)
+from pyramid.authentication import SessionAuthenticationHelper
 from pyramid.authorization import ACLHelper
 from pyramid.httpexceptions import HTTPForbidden
 from pyramid.interfaces import ISecurityPolicy
@@ -16,7 +13,11 @@ from warehouse.accounts.utils import UserContext
 from warehouse.cache.http import add_vary_callback
 from warehouse.errors import WarehouseDenied
 from warehouse.predicates import auth_methods_for_route
-from warehouse.utils.security_policy import AuthenticationMethod, principals_for
+from warehouse.utils.security_policy import (
+    AuthenticationMethod,
+    decode_basic_credentials,
+    principals_for,
+)
 
 
 def _format_exc_status(exc, message):
@@ -134,7 +135,11 @@ class BasicAuthSecurityPolicy:
         if allowed is None or AuthenticationMethod.BASIC_AUTH not in allowed:
             return
 
-        credentials = extract_http_basic_credentials(request)
+        scheme, _, value = request.headers.get("Authorization", "").partition(" ")
+        if scheme.lower() != "basic":
+            return
+        # Preserve the legacy policy's permissive base64 deprecation path.
+        credentials = decode_basic_credentials(value, validate=False)
         if credentials is None:
             return
 
@@ -142,7 +147,7 @@ class BasicAuthSecurityPolicy:
 
         # The API Token username is allowed to pass through to the
         # MacaroonSecurityPolicy.
-        if username == "__token__":
+        if username == b"__token__":
             return
 
         raise _format_exc_status(

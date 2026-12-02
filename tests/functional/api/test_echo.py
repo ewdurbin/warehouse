@@ -143,3 +143,12 @@ def test_legacy_action_param(webtest):
 
     assert resp.content_type == "application/problem+json"
     assert resp.json["detail"] == "Access was denied to this resource."
+
+
+@pytest.mark.parametrize("method", ["HEAD", "OPTIONS"])
+def test_echo_unsupported_safe_method(webtest, observer_headers, method):
+    response = webtest.request(
+        "/danger-api/echo", method=method, headers=observer_headers, status=405
+    )
+
+    assert response.headers["Allow"] == "GET"

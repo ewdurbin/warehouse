@@ -412,7 +412,9 @@ class DatabaseUserService:
         )
 
     def is_disabled(self, user_id):
-        user = self.get_user(user_id)
+        return self.is_disabled_user(self.get_user(user_id))
+
+    def is_disabled_user(self, user):
 
         if user.is_frozen:
             return (True, DisableReason.AccountFrozen)

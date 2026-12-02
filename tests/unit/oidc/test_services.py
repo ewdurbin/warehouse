@@ -4,6 +4,7 @@ import datetime as dt
 
 import jwt
 import pytest
+import redis
 import responses
 
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -479,9 +480,21 @@ class TestOIDCPublisherService:
             == "https://example.com/.well-known/openid-configuration"
         )
         capture_message.assert_called_once_with(
-            "OIDC publisher example failed to return configuration: "
-            "https://example.com/.well-known/openid-configuration"
+            "OIDC publisher example failed to return configuration"
         )
+
+    @pytest.mark.parametrize("document", [[], {"issuer": "https://other.example"}])
+    @responses.activate
+    def test_refresh_keyset_wrong_issuer(self, document, mocker):
+        issuer = "https://example.com"
+        service = services.OIDCPublisherService(
+            None, "example", issuer, "aud", "", None
+        )
+        old = {"old": {}}
+        mocker.patch.object(service, "_get_keyset", return_value=(old, False))
+        responses.get(f"{issuer}/.well-known/openid-configuration", json=document)
+        assert service._refresh_keyset(issuer) == old
+        assert len(responses.calls) == 1
 
     @responses.activate
     def test_refresh_keyset_oidc_config_no_jwks_uri(
@@ -501,7 +514,7 @@ class TestOIDCPublisherService:
         responses.add(
             responses.GET,
             "https://example.com/.well-known/openid-configuration",
-            json={},
+            json={"issuer": "https://example.com"},
         )
         capture_message = mocker.patch.object(
             services.sentry_sdk, "capture_message", autospec=True
@@ -534,7 +547,10 @@ class TestOIDCPublisherService:
         responses.add(
             responses.GET,
             "https://example.com/.well-known/openid-configuration",
-            json={"jwks_uri": "https://example.com/.well-known/jwks.json"},
+            json={
+                "issuer": "https://example.com",
+                "jwks_uri": "https://example.com/.well-known/jwks.json",
+            },
         )
         responses.add(
             responses.GET,
@@ -563,8 +579,7 @@ class TestOIDCPublisherService:
             5,
         ]
         capture_message.assert_called_once_with(
-            "OIDC publisher example failed to return JWKS JSON: "
-            "https://example.com/.well-known/jwks.json"
+            "OIDC publisher example failed to return JWKS JSON"
         )
 
     @responses.activate
@@ -585,12 +600,15 @@ class TestOIDCPublisherService:
         responses.add(
             responses.GET,
             "https://example.com/.well-known/openid-configuration",
-            json={"jwks_uri": "https://example.com/.well-known/jwks.json"},
+            json={
+                "issuer": "https://example.com",
+                "jwks_uri": "https://example.com/.well-known/jwks.json",
+            },
         )
         responses.add(
             responses.GET,
             "https://example.com/.well-known/jwks.json",
-            json={},
+            json={"issuer": "https://example.com"},
         )
         capture_message = mocker.patch.object(
             services.sentry_sdk, "capture_message", autospec=True
@@ -621,12 +639,25 @@ class TestOIDCPublisherService:
         responses.add(
             responses.GET,
             "https://example.com/.well-known/openid-configuration",
-            json={"jwks_uri": "https://example.com/.well-known/jwks.json"},
+            json={
+                "issuer": "https://example.com",
+                "jwks_uri": "https://example.com/.well-known/jwks.json",
+            },
         )
         responses.add(
             responses.GET,
             "https://example.com/.well-known/jwks.json",
-            json={"keys": [{"kid": "fake-key-id", "foo": "bar"}]},
+            json={
+                "keys": [
+                    {
+                        "kid": "fake-key-id",
+                        "kty": "RSA",
+                        "n": "ZHVtbXkK",
+                        "e": "AQAB",
+                        "extra": "drop",
+                    }
+                ]
+            },
         )
         capture_message = mocker.patch.object(
             services.sentry_sdk, "capture_message", autospec=True
@@ -634,14 +665,30 @@ class TestOIDCPublisherService:
 
         keys = service._refresh_keyset("https://example.com")
 
-        assert keys == {"fake-key-id": {"kid": "fake-key-id", "foo": "bar"}}
+        assert keys == {
+            "fake-key-id": {
+                "kid": "fake-key-id",
+                "kty": "RSA",
+                "n": "ZHVtbXkK",
+                "e": "AQAB",
+                "key_ops": ["verify"],
+            }
+        }
         metrics.increment.assert_not_called()
         assert len(responses.calls) == 2
         capture_message.assert_not_called()
 
         # Ensure that we also cached the updated keyset as part of refreshing.
         keys, timeout = service._get_keyset("https://example.com")
-        assert keys == {"fake-key-id": {"kid": "fake-key-id", "foo": "bar"}}
+        assert keys == {
+            "fake-key-id": {
+                "kid": "fake-key-id",
+                "kty": "RSA",
+                "n": "ZHVtbXkK",
+                "e": "AQAB",
+                "key_ops": ["verify"],
+            }
+        }
         assert timeout is True
 
     def test_get_key_cached(self, metrics, monkeypatch, mocker):
@@ -722,7 +769,7 @@ class TestOIDCPublisherService:
 
         with pytest.raises(
             jwt.PyJWTError,
-            match=r"Key ID 'fake-key-id' not found for issuer 'https://example.com'",
+            match="Unknown OIDC signing key",
         ):
             service._get_key("fake-key-id", "https://example.com")
 
@@ -730,7 +777,6 @@ class TestOIDCPublisherService:
             "warehouse.oidc.get_key.error",
             tags=[
                 "publisher:example",
-                "key_id:fake-key-id",
                 "issuer_url:https://example.com",
             ],
         )
@@ -842,8 +888,68 @@ class TestOIDCPublisherService:
 
         assert service.jwt_identifier_exists(jwt_identifier) is True
 
+    @pytest.mark.parametrize("failure", ["execute", "reserve", "confirm"])
+    def test_replay_command_failure_omits_identifier(self, metrics, mocker, failure):
+        service = services.OIDCPublisherService(
+            session=mocker.sentinel.session,
+            publisher="example",
+            issuer_url="https://example.com",
+            audience="upload",
+            cache_url="redis://localhost",
+            metrics=metrics,
+        )
+        client = mocker.patch.object(redis.StrictRedis, "from_url")
+        pipeline = client.return_value.__enter__.return_value.pipeline.return_value
+        error = redis.ResponseError("private-identifier")
+        if failure == "execute":
+            pipeline.execute.side_effect = error
+        else:
+            pipeline.execute.return_value = (
+                (error, None) if failure == "reserve" else (None, error)
+            )
+        with pytest.raises(
+            redis.ResponseError, match=r"^OIDC replay reservation failed$"
+        ) as exc:
+            service.store_jwt_identifier("private-identifier", 100)
+        assert exc.value.__context__ is None
+
+    @pytest.mark.parametrize("decoded", [False, True])
+    def test_reservation_accepts_matching_response_codec(self, mocker, decoded):
+        service = services.OIDCPublisherService(
+            session=mocker.sentinel.session,
+            publisher="example",
+            issuer_url="https://example.com",
+            audience="upload",
+            cache_url="redis://localhost",
+            metrics=mocker.sentinel.metrics,
+        )
+        encoder = redis.Redis(decode_responses=decoded).get_encoder()
+        client = mocker.patch.object(redis.StrictRedis, "from_url")
+        connection = client.return_value.__enter__.return_value
+        connection.get_encoder.return_value = encoder
+        pipeline = connection.pipeline.return_value
+        marker = "01020304"
+        mocker.patch.object(services.secrets, "token_hex", return_value=marker)
+        pipeline.execute.return_value = (None, encoder.decode(encoder.encode(marker)))
+        assert service.store_jwt_identifier("test", 100) is True
+
+    def test_elapsed_reservation_cannot_claim_another_writers_marker(self, mocker):
+        service = services.OIDCPublisherService(
+            session=mocker.sentinel.session,
+            publisher="example",
+            issuer_url="https://example.com",
+            audience="upload",
+            cache_url="redis://localhost",
+            metrics=mocker.sentinel.metrics,
+        )
+        client = mocker.patch.object(redis.StrictRedis, "from_url")
+        pipeline = client.return_value.__enter__.return_value.pipeline.return_value
+        pipeline.execute.return_value = (None, b"another writer")
+        assert service.store_jwt_identifier("same-jti", 100) is False
+
+    @pytest.mark.parametrize("fraction", [0, 0.75])
     def test_store_jwt_identifier_returns_true_on_first_store(
-        self, metrics, mockredis, monkeypatch, mocker
+        self, metrics, mockredis, monkeypatch, mocker, fraction
     ):
         service = services.OIDCPublisherService(
             session=mocker.sentinel.session,
@@ -861,8 +967,10 @@ class TestOIDCPublisherService:
         )
         jwt_identifier = "6e67b1cb-2b8d-4be5-91cb-757edb2ec970"
 
-        # First store should succeed
-        result = service.store_jwt_identifier(jwt_identifier, expiration=expiration)
+        # A fractional signed NumericDate uses the same Redis reservation.
+        result = service.store_jwt_identifier(
+            jwt_identifier, expiration=expiration + fraction
+        )
         assert result is True
 
     def test_store_jwt_identifier_returns_false_on_duplicate(
@@ -921,7 +1029,7 @@ class TestOIDCPublisherService:
         # The key must still exist in Redis so a subsequent replay is blocked
         assert service.jwt_identifier_exists(jwt_identifier) is True
 
-    def test_store_jwt_identifier_evicts_when_fully_expired(
+    def test_store_jwt_identifier_denies_when_fully_expired(
         self, metrics, mockredis, monkeypatch, mocker
     ):
         """
@@ -948,7 +1056,7 @@ class TestOIDCPublisherService:
 
         jwt_identifier = "long-expired-jti"
         result = service.store_jwt_identifier(jwt_identifier, expiration=expiration)
-        assert result is True
+        assert result is False
 
         # The key should NOT persist — Redis evicts it immediately
         assert service.jwt_identifier_exists(jwt_identifier) is False
@@ -1297,3 +1405,60 @@ class TestPyJWTBackstop:
                 },
                 audience="a",
             )
+
+
+def test_replay_key_preserves_wire_identity_and_surrogate_distinctions():
+    service = object.__new__(services.OIDCPublisherService)
+    service.issuer_url = "https://issuer.invalid"
+    keys = [service._replay_key(value) for value in ["token", chr(0xD800), chr(0xD801)]]
+    assert keys[0].tobytes() == b"/warehouse/oidc/https://issuer.invalid/token"
+    assert len(set(keys)) == 3
+    assert "token" not in repr(keys[0])
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        {"kid": 3},
+        {"kty": "EC"},
+        {"alg": "RS512"},
+        {"use": "enc"},
+        {"key_ops": None},
+        {"key_ops": ["sign"]},
+        {"key_ops": [1, "verify"]},
+        {"key_ops": ["verify", "verify"]},
+        {"use": "sig", "key_ops": ["verify", "decrypt"]},
+        {"p": "private"},
+        {"n": 7},
+        {"e": "AA"},
+    ],
+)
+def test_provider_key_eligibility(bad):
+    key = {"kid": "one", "kty": "RSA", "n": "ZHVtbXkK", "e": "AQAB"}
+    invalid = key | bad if isinstance(bad, dict) else bad
+    assert services._provider_verification_keys([invalid]) == {}
+
+
+def test_provider_key_aliases_and_conflicts():
+    key = {"kid": "one", "kty": "RSA", "n": "ZHVtbXkK", "e": "AQAB"}
+    alias = key | {"use": "sig", "alg": "RS256", "comment": "unused"}
+    expected = key | {"key_ops": ["verify"]}
+    assert services._provider_verification_keys([key, alias]) == {"one": expected}
+    conflicting = key | {"n": "ZHVtbXkN"}
+    assert services._provider_verification_keys([alias, conflicting, key]) == {}
+
+
+@responses.activate
+@pytest.mark.parametrize("target_scheme", ["http", "https"])
+def test_provider_redirect_scheme(target_scheme):
+    url = "https://discovery.example/document"
+    target = f"{target_scheme}://keys.example/current"
+    responses.get(url, status=302, headers={"Location": target})
+    if target_scheme == "https":
+        responses.get(target, json={"issuer": "fixture"})
+        assert services._provider_document(url) == {"issuer": "fixture"}
+        assert len(responses.calls) == 2
+    else:
+        assert services._provider_document(url) is None
+        assert len(responses.calls) == 1

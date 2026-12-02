@@ -20,6 +20,7 @@ from warehouse.oidc.models._core import (
     PendingOIDCPublisher,
     check_claim_binary,
     check_claim_invariant,
+    lookup_text,
 )
 
 if typing.TYPE_CHECKING:
@@ -70,8 +71,10 @@ class GooglePublisherMixin:
 
     @classmethod
     def lookup_by_claims(cls, session: Session, signed_claims: SignedClaims) -> Self:
-        query: Query = Query(cls).filter_by(email=signed_claims["email"])
-        publishers = query.with_session(session).all()
+        query: Query = Query(cls).filter_by(email=lookup_text(signed_claims, "email"))
+        publishers = (
+            query.execution_options(redact_parameters=True).with_session(session).all()
+        )
 
         if (sub := signed_claims.get("sub")) and (
             specific_publisher := first_true(publishers, pred=lambda p: p.sub == sub)

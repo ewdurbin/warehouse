@@ -61,7 +61,9 @@ def api_v0_view_config(**kwargs):
     return _wrapper
 
 
-@api_v0_view_config(route_name="api.echo", permission=Permissions.APIEcho)
+@api_v0_view_config(
+    route_name="api.echo", permission=Permissions.APIEcho, require_methods=["GET"]
+)
 def api_echo(request: Request):
     return {
         "username": request.user.username,
