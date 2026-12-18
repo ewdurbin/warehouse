@@ -357,6 +357,40 @@ def test_update_description_html(db_request):
     }
 
 
+@pytest.mark.parametrize(
+    "content_type", ["text/x-rst", None, "", "TEXT/X-RST; charset=UTF-8"]
+)
+def test_update_description_html_after_rst_suspension(db_request, content_type):
+    description = DescriptionFactory.create(
+        raw=":emphasis:`hello`",
+        content_type=content_type,
+        html="<pre>:emphasis:`hello`</pre>",
+        rendered_by=readme.renderer_version(),
+    )
+
+    update_description_html(db_request)
+    assert description.html == "<pre>:emphasis:`hello`</pre>"
+
+    # The one-time repair marks suspended renders stale after deployment.
+    description.rendered_by = ""
+    update_description_html(db_request)
+
+    assert description.html == "<p><em>hello</em></p>\n"
+    assert description.rendered_by == readme.renderer_version()
+
+
+def test_update_description_html_unencodable_rst(db_request):
+    description = DescriptionFactory.create(
+        raw=".. |x| unicode:: U+D800\n\n|x|",
+        content_type="text/x-rst",
+        html="old",
+        rendered_by="old",
+    )
+    update_description_html(db_request)
+    assert description.html == ".. |x| unicode:: U+D800<br><br>|x|"
+    assert description.rendered_by == readme.renderer_version()
+
+
 @pytest.mark.parametrize("content_type", ["text/plain", "text/x-rst"])
 def test_update_description_html_plaintext_rejected(
     db_request, monkeypatch, content_type

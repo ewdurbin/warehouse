@@ -70,7 +70,7 @@ native sanitizer. Strict uploads return 400 and backfills can save escaped
 plaintext. The same exception during parsing still propagates, as do
 malformed responses and traps.
 
-## Resource limits
+## Resource limits and backfills
 
 Each worker process runs one guest at a time. Concurrent callers wait for
 the shared engine before starting the four-second deadline, which covers
@@ -79,6 +79,34 @@ per stage and 256 MiB of linear memory per instance. Uploads that exceed a
 size limit or the deadline return 400. Unexpected renderer failures follow
 Warehouse's normal error handling. The limits do not cap native RSS or
 sanitizer time. Wasmtime and nh3 run with application privileges.
+
+`warehouse.readme.renderer_version()` returns the installed `readme-renderer`
+version. Switching to WASI leaves existing renders current. Every five minutes
+`update_description_html` processes up to 500 descriptions with a different
+version. On a renderer error it keeps the previous HTML and version for retry.
+
+### One-time recovery after the RST suspension
+
+The suspension kept the same renderer version (46.0) but wrapped escaped RST
+in `<pre>` like explicit plaintext. After **all upload and background workers**
+have switched to WASI, review the candidate count and sample rows using this
+predicate. The wrapper identifies likely candidates. Release creation dates can miss
+older releases re-rendered during the suspension.
+
+```sql
+UPDATE release_descriptions
+SET rendered_by = ''
+WHERE rendered_by = '46.0'
+  AND (content_type IS NULL OR content_type = ''
+       OR content_type ~* '^\s*text/x-rst\s*(;|$)')
+  AND html ~ '^<pre>([^<]|<br>)*</pre>$';
+```
+
+Run this once, in ID ranges if needed. The empty version marks rows for the
+existing job without changing the displayed HTML. Monitor
+`warehouse.readme.backfill.failed` and the remaining empty versions. If the
+installed renderer has already moved past 46.0, the normal job covers these
+rows automatically.
 
 ## Updating dependencies
 
