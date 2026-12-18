@@ -131,6 +131,34 @@ for crate in "$CARGO_HOME"/registry/src/*/*; do
 done
 EOF
 
+# BuildKit only downloads the Wasmtime CLI for the target architecture.
+FROM scratch AS wasmtime-amd64
+ADD --unpack=true --checksum=sha256:a18020674fac4107f329bc9ed720ea9c88e4b30a61e8a527787bcce051123d32 \
+    https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz /
+
+FROM scratch AS wasmtime-arm64
+ADD --unpack=true --checksum=sha256:a263f34aefad1b24ba4d9ca635ddfea415f4acfe3f3f1bb6d4525c34fc6a7397 \
+    https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-aarch64-linux.tar.xz /
+
+FROM wasmtime-${TARGETARCH} AS wasmtime-cli
+
+FROM base AS readme-build
+WORKDIR /build
+COPY readme-wasm/src/bindings.txt ./
+RUN --mount=type=cache,id=readme-pip,target=/root/.cache \
+    python -m pip install --target out/python --no-compile --require-hashes \
+        --only-binary=:all: --no-deps -r bindings.txt
+COPY --from=wasmtime-cli /wasmtime-*/wasmtime ./wasmtime
+COPY --from=wasmtime-cli /wasmtime-*/LICENSE out/licenses/wasmtime
+# Precompiled modules require an exact version match, including the patch.
+RUN --network=none <<'EOF'
+set -eu
+version="$(./wasmtime --version | cut -d ' ' -f 2)"
+python -m pip freeze --path out/python | grep -Fx "wasmtime==$version"
+echo "v$version" > out/wasmtime-version
+EOF
+
+
 # Now we're going to build our actual application image
 FROM base
 
