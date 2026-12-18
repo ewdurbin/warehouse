@@ -5,9 +5,11 @@
 from email.message import EmailMessage
 
 from warehouse.readme import _renderer
+from warehouse.readme._renderer import GuestRenderError
 from warehouse.readme._sandbox import RenderError, RenderLimitError
 
 __all__ = [
+    "GuestRenderError",
     "RenderError",
     "RenderLimitError",
     "render",
@@ -18,6 +20,17 @@ _RENDERERS = {
     "text/markdown": _renderer.render_markdown,
     "text/x-rst": _renderer.render_rst,
 }
+
+
+def _render_or_none(renderer, value):
+    try:
+        return renderer(value)
+    except GuestRenderError[UnicodeEncodeError] as exc:
+        # Native readme_renderer.clean rejected unencodable HTML. The guest
+        # now encodes it before sanitization. Parser errors must still propagate.
+        if exc.stage != "encode":
+            raise
+        return None
 
 
 def render(
@@ -44,10 +57,10 @@ def render(
 
     plaintext = _RENDERERS["text/plain"]
     renderer = _RENDERERS.get(content_type, plaintext)
-    rendered = renderer(value)
+    rendered = _render_or_none(renderer, value)
     if rendered is None:
         if use_fallback and renderer is not plaintext:
-            return plaintext(value)
+            return _render_or_none(plaintext, value)
         return None
 
     # Only explicit plaintext gets the preformatted wrapper.

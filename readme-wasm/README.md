@@ -41,7 +41,29 @@ raw Markdown. The Python guest reads a one-byte prefix followed by RST
 (`D`), HTML from Comrak (`M`), or plain text (`T`).
 
 The first stdout byte identifies the result. `H` precedes HTML and a lone
-`R` rejects the markup.
+`R` rejects the markup. The Python guest can also send `E` followed by a
+UTF-8 JSON object containing the `stage` (`render` or `encode`), exception
+`type` (up to 128 characters) and `message` (up to 2,048 characters). The
+host caps that payload at 16 KiB and validates all three fields before
+raising `GuestRenderError`. Treat its `stage`, `exception_type` and
+`guest_message` as untrusted data. Never display the message to publishers.
+
+Use `except GuestRenderError[ValueError]` to catch a guest that reports
+`ValueError` or a built-in subclass such as `UnicodeDecodeError`. A native
+`except ValueError` still catches only host errors. The host caches
+wrappers for built-in exceptions and their parents on first use. Only
+names in a fixed list of built-in `Exception` subclasses can select a
+wrapper. Unknown names use `GuestRenderError` directly. The host never
+imports or instantiates the exception class named by the guest.
+
+An RST Unicode substitution can produce a surrogate that fails UTF-8
+encoding. The guest reports this error like any other exception.
+`warehouse.readme` catches `GuestRenderError[UnicodeEncodeError]`
+and treats it as a rejection only when the guest was encoding the final
+HTML. This preserves the rejection that previously occurred inside the
+native sanitizer. Strict uploads return 400 and backfills can save escaped
+plaintext. The same exception during parsing still propagates, as do
+malformed responses and traps.
 
 ## Resource limits
 

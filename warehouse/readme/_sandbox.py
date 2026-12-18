@@ -17,9 +17,10 @@ _ROOT = "/opt/warehouse/readme"
 _MEMORY_LIMIT = 256 * 1024 * 1024  # Guest linear memory, not native RSS.
 _render_lock = threading.Lock()
 
-# Both guests return HTML or a lone rejection byte.
+# Both guests return HTML or a lone rejection byte. Only Python reports errors.
 HTML = b"H"
 REJECTED = b"R"
+ERROR = b"E"
 
 
 class RenderError(Exception):
@@ -97,15 +98,20 @@ class _Session:
     runtime: _Runtime
     deadline: float
 
-    def run(self, module, data, *, output_limit):
+    def run(self, module, data, *, output_limit, error_limit):
         """Check the output budget before buffering each write from the guest."""
         output = bytearray()
         overflow: RenderError | None = None
 
         def capture(chunk):
             nonlocal overflow
-            # The tag can arrive separately. The budget excludes that byte.
+            # The tag can arrive separately. Neither budget counts that byte.
             size = len(output) + len(chunk)
+            if (output or chunk).startswith(ERROR) and size > error_limit + 1:
+                overflow = RenderError(
+                    "Invalid README error response", reason="invalid-response"
+                )
+                return -errno.EFBIG
             if size > output_limit + 1:
                 overflow = RenderLimitError.output_limit()
                 return -errno.EFBIG
