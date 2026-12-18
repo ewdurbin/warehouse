@@ -90,6 +90,11 @@ archive digests, match the WASI SDK image to the release and check the link
 flags against the supplied Makefile. Update the header, library and archive
 paths when changing Python minor versions.
 
+The Markdown tests compare the final HTML from Warehouse's WASI pipeline
+with native readme-renderer output for representative GitHub Flavored
+Markdown examples. If they diverge after an upgrade, review the Comrak
+crate version and the options in `src/comrak/src/main.rs`.
+
 ### Wasmtime
 
 Wasmtime checks the [full engine version](https://docs.wasmtime.dev/api/wasmtime/enum.ModuleVersionStrategy.html)
@@ -107,7 +112,9 @@ gh api repos/bytecodealliance/wasmtime/releases/tags/v51.0.0 \
     --jq '.assets[] | select(.name | test("-(aarch64|x86_64)-linux[.]tar[.]xz$")) | "\(.digest)  \(.name)"'
 ```
 
-Rebuild both AOT modules on each target platform.
+Rebuild both AOT modules on each target platform. Run
+`make tests T=tests/unit/readme` to exercise policy, limits and built-in
+lexer aliases.
 
 ## Before rollout
 

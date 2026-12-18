@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from itertools import batched
+
 import pytest
+
+from pygments.lexers import get_all_lexers
+from readme_renderer import markdown, rst, txt
 
 from warehouse import readme
 
@@ -51,6 +56,25 @@ def test_disabled_directives(source):
     assert readme.render(source) == readme.render(source, "unknown/type")
 
 
+@pytest.mark.parametrize(
+    "encoding",
+    ["latin-1", "Windows-1252", "utf-8-sig", "Shift_JIS", "bz2", "zlib", "zip"],
+)
+def test_csv_table_encoding_matches_native(encoding):
+    # The option is validated even though the inline table is already Unicode.
+    source = f".. csv-table::\n   :encoding: {encoding}\n\n   café,東京"
+    expected = rst.render(source)
+    assert expected is not None
+    assert readme.render(source, use_fallback=False) == expected
+
+
+@pytest.mark.parametrize("encoding", ["", "missing-codec", "mbcs"])
+def test_invalid_csv_table_encoding(encoding):
+    source = f".. csv-table::\n   :encoding: {encoding}\n\n   a,<b>"
+    assert readme.render(source, use_fallback=False) is None
+    assert readme.render(source) == txt.render(source)
+
+
 def test_markdown():
     html = readme.render(
         "# Heading\n\n[link](#heading)\n\n"
@@ -63,6 +87,53 @@ def test_markdown():
     assert "<script>" not in html
     assert readme.render("", "text/markdown", use_fallback=False) is None
     assert readme.render("", "text/markdown") == ""
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param("> [!NOTE]\n> Check this.", id="alert"),
+        pytest.param("Visit https://example.com/docs", id="autolink"),
+        pytest.param("Note[^1]\n\n[^1]: Details", id="footnote"),
+        pytest.param("# Heading\n\n[link](#heading)", id="heading-link"),
+        pytest.param(":snake:", id="shortcode"),
+        pytest.param("~~removed~~", id="strikethrough"),
+        pytest.param("| a | b |\n|---|---|\n| 1 | 2 |", id="table"),
+        pytest.param("<script>filtered</script>", id="tag-filter"),
+        pytest.param("- [x] done\n- [ ] pending", id="task-list"),
+        pytest.param("Text with <em>emphasis</em>", id="inline-html"),
+        pytest.param("```python\npass\n```", id="highlighting"),
+    ],
+)
+def test_markdown_matches_native_renderer(source):
+    expected = markdown.render(source)
+    assert expected is not None
+    assert readme.render(source, "text/markdown", use_fallback=False) == expected
+
+
+@pytest.mark.parametrize(
+    ("content_type", "render_native", "block"),
+    [
+        ("text/markdown", markdown.render, "```{alias}\n{code}\n```\n"),
+        ("text/x-rst", rst.render, ".. code-block:: {alias}\n\n   {code}\n"),
+    ],
+    ids=["markdown", "rst"],
+)
+def test_builtin_lexers_match_native_renderer(content_type, render_native, block):
+    # A missing lazy import in the snapshot can leave a code block unhighlighted.
+    aliases = sorted(
+        {alias for _, names, _, _ in get_all_lexers(plugins=False) for alias in names}
+    )
+    for batch in batched(aliases, 25, strict=False):
+        source = "\n".join(
+            block.format(alias=alias, code='print("café", 42)') for alias in batch
+        )
+        expected = render_native(source)
+        assert expected is not None, batch
+        assert expected.count("</pre>") == len(batch), batch
+
+        html = readme.render(source, content_type, use_fallback=False)
+        assert html == expected, batch
 
 
 def test_no_native_renderer_even_on_fallback(mocker):
