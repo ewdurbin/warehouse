@@ -131,6 +131,27 @@ for crate in "$CARGO_HOME"/registry/src/*/*; do
 done
 EOF
 
+# Use the base image's CPython headers with the WASI build's configuration.
+FROM base AS python-wasi-libs
+WORKDIR /build
+ADD --checksum=sha256:ad47177fb168b2acd527464c2cff7fd2b215a539fabbf4aca0f158f6e2dde629 \
+    https://github.com/brettcannon/cpython-wasi-build/releases/download/v${PYTHON_VERSION}/_build-python-${PYTHON_VERSION}-wasi_sdk-33.zip /build/python-build.zip
+RUN --network=none python -m zipfile -e python-build.zip cpython && \
+    cp -r /usr/local/include/python3.15 cpython/include && \
+    cp cpython/pyconfig.h cpython/include/
+
+# Link the two entry points against prebuilt WASI CPython. Match the stack,
+# memory and emulation libraries in the archive's Makefile.
+FROM ghcr.io/webassembly/wasi-sdk:wasi-sdk-33@sha256:f4d3519a6d4b36e8fd541019e13cb8d232980d9586e2b185f872ab97ea15bcfd AS python-wasi
+WORKDIR /build
+COPY --from=python-wasi-libs /build/cpython/ ./
+COPY readme-wasm/src/embed.c readme-wasm/src/initialize.py readme-wasm/src/entry.py ./
+RUN --network=none "$CC" -std=c23 -O2 -mexec-model=reactor -Iinclude \
+    -Wl,--stack-first,-z,stack-size=16777216,--initial-memory=41943040 \
+    embed.c libpython3.15.a Modules/_hacl/*.a Modules/expat/libexpat.a \
+    -ldl -lwasi-emulated-signal -lwasi-emulated-getpid \
+    -lwasi-emulated-process-clocks -lpthread -lm -o renderer.wasm
+
 # BuildKit only downloads the Wasmtime CLI for the target architecture.
 FROM scratch AS wasmtime-amd64
 ADD --unpack=true --checksum=sha256:a18020674fac4107f329bc9ed720ea9c88e4b30a61e8a527787bcce051123d32 \
@@ -142,6 +163,9 @@ ADD --unpack=true --checksum=sha256:a263f34aefad1b24ba4d9ca635ddfea415f4acfe3f3f
 
 FROM wasmtime-${TARGETARCH} AS wasmtime-cli
 
+# Use Wizer to snapshot CPython after loading readme_renderer, Docutils
+# and Pygments with trusted inputs. Precompile the snapshot and the separate
+# Comrak WASI module for the target architecture.
 FROM base AS readme-build
 WORKDIR /build
 COPY readme-wasm/src/bindings.txt ./
@@ -157,6 +181,39 @@ version="$(./wasmtime --version | cut -d ' ' -f 2)"
 python -m pip freeze --path out/python | grep -Fx "wasmtime==$version"
 echo "v$version" > out/wasmtime-version
 EOF
+ADD --checksum=sha256:b8a63559c56760bbdc310dedb74fd69d10bcbafae26b705bea0ad353ad256888 \
+    https://github.com/brettcannon/cpython-wasi-build/releases/download/v${PYTHON_VERSION}/python-${PYTHON_VERSION}-wasi_sdk-33.zip /build/python.zip
+# pip rejects extras in constraints. Strip them only from the guest's copy
+# of the pinned requirements, preserving Warehouse's versions and hashes.
+RUN --mount=type=cache,id=readme-pip,target=/root/.cache \
+    --mount=type=bind,source=requirements/main.txt,target=/build/main.txt \
+    sed -E 's/^([[:alnum:]_.-]+)\[[^]]+\]==/\1==/' main.txt > constraints.txt && \
+    python -m pip install --target py/lib/python3.15/site-packages \
+        --no-compile --require-hashes --only-binary=:all: --no-deps \
+        --platform any --abi none -c constraints.txt \
+        docutils readme-renderer pygments && \
+    python -m pip freeze --path py/lib/python3.15/site-packages > out/guest.txt
+COPY readme-wasm/src/prepare.py ./
+RUN --network=none python -I prepare.py
+COPY --from=python-wasi /build/renderer.wasm .
+RUN --network=none env -i ./wasmtime wizer -C cache=n \
+        -S cli=y,tcp=n,udp=n,allow-ip-name-lookup=n,inherit-network=n,inherit-env=n \
+        --dir py/lib::/lib --env PYTHONHOME=/ --env PYTHONUTF8=1 \
+        --env PYTHONDONTWRITEBYTECODE=1 --env PYTHONNOUSERSITE=1 \
+        -o initialized.wasm renderer.wasm </dev/null && \
+    test -s initialized.wasm
+COPY --from=comrak-wasi /comrak.wasm .
+RUN --network=none <<'EOF'
+set -eu
+target="$(uname -m)-unknown-linux-gnu"
+for module in initialized comrak; do
+    ./wasmtime compile --target "$target" \
+        -C cache=n,collector=drc -W epoch-interruption=y,max-wasm-stack=2097152 \
+        -o "out/$module.cwasm" "$module.wasm"
+done
+chmod 0444 out/*.cwasm
+EOF
+COPY --from=comrak-wasi /notices/ /build/out/licenses/comrak/
 
 
 # Now we're going to build our actual application image

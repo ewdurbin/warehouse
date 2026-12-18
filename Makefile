@@ -72,6 +72,10 @@ build: ## Build all development containers
 
 	docker system prune -f --filter "label=com.docker.compose.project=warehouse"
 
+.PHONY: build-readme
+build-readme: ## Build only the WASI README renderer
+	docker build --target readme-build -t warehouse:readme-build .
+
 serve: .state/docker-build ## Start Warehouse and its dependencies
 	$(MAKE) .state/db-populated
 	$(MAKE) .state/search-indexed
