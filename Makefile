@@ -33,7 +33,9 @@ help: ## Show available commands
 		/^[a-zA-Z0-9_.-]+:.*##/ {printf "  \033[36m%-24s\033[0m %s\n", $$1, $$2} \
 		/^##@/ {printf "\n\033[1m%s\033[0m\n", substr($$0, 5)}' $(MAKEFILE_LIST)
 
-.state/docker-build-base: Dockerfile package.json package-lock.json requirements/main.txt requirements/deploy.txt requirements/lint.txt requirements/tests.txt requirements/dev.txt
+.state/docker-build-base: Dockerfile package.json package-lock.json \
+	requirements/main.txt requirements/deploy.txt requirements/lint.txt \
+	requirements/tests.txt requirements/dev.txt $(shell find readme-wasm/src)
 	# Build our base container for this project.
 	docker compose build --build-arg IPYTHON=$(IPYTHON) --force-rm base
 

@@ -1,6 +1,7 @@
 # Embedded README rendering prototype
 
-Run `make build-readme` to build just the renderer.
+Run `make build-readme` to build just the renderer. `make tests` rebuilds
+the development image when files under `readme-wasm/src/` change.
 
 ## Building the Python snapshot
 
@@ -9,6 +10,46 @@ the two Python scripts in the module. Wizer calls `wizer-initialize` during
 the image build to start Python and run `src/initialize.py` with the library
 directory mounted. Warehouse calls `_start` on a fresh copy of that snapshot
 to run `src/entry.py`, which reads one description from stdin.
+
+## Isolation and failure handling
+
+Each invocation gets a fresh WASI store and instance with no directories,
+environment or sockets. Linux memfd and procfs supply stdin. Output goes to
+a bounded callback. Only deserialize the image's trusted AOT artifacts.
+
+- RST runs Docutils in a Wizer snapshot of CPython. The build resolves all
+  built-in Pygments aliases. It also primes a few popular lexers to reduce
+  first-use regex compilation. The registry determines language coverage.
+- The snapshot preloads the available Python codecs and clears the
+  `encodings` package search path so unknown names fail without filesystem
+  access. Docutils validates `:encoding:` even on inline CSV tables. For
+  compatibility with native Python, inline CSV also accepts the names of
+  the unavailable `bz2` and `zlib` codecs. No decompression is performed.
+  File and URL insertion remain disabled.
+- Markdown runs a WASI build of Comrak followed by the same Python snapshot
+  for link rewriting and highlighting. Text and escaped fallback use the
+  snapshot's plaintext renderer.
+- The guest's copy of `clean` is an identity function. **All guest HTML is
+  untrusted.** Warehouse enforces readme-renderer's nh3 policy on the host,
+  allowing only `br` tags for text. A trap never retries in a native parser.
+
+## Guest protocol
+
+`warehouse.readme._sandbox` runs each stage in a fresh WASI instance.
+`warehouse.readme._renderer` supplies UTF-8 input on stdin. Comrak reads
+raw Markdown. The Python guest reads a one-byte prefix followed by RST
+(`D`), HTML from Comrak (`M`), or plain text (`T`).
+
+The first stdout byte identifies the result. `H` precedes HTML and a lone
+`R` rejects the markup.
+
+## Resource limits
+
+Each worker process runs one guest at a time. Concurrent callers wait for
+the shared engine before starting the four-second deadline, which covers
+both Markdown stages. The limits are 1 MiB of UTF-8 input, 8 MiB of output
+per stage and 256 MiB of linear memory per instance. The limits do not cap
+native RSS or sanitizer time. Wasmtime and nh3 run with application privileges.
 
 ## Updating dependencies
 

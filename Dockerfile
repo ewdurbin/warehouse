@@ -221,7 +221,7 @@ FROM base
 
 # Setup some basic environment variables that are ~never going to change.
 ENV PYTHONUNBUFFERED=1
-ENV PYTHONPATH=/opt/warehouse/src/
+ENV PYTHONPATH=/opt/warehouse/src/:/opt/warehouse/readme/python
 
 # We create an /opt directory with a virtual environment in it to store our
 # application in
@@ -293,6 +293,8 @@ COPY pyramid_components/ /opt/warehouse/src/pyramid_components/
 RUN --mount=type=cache,id=pkg,target=/root/.cache \
         pip --disable-pip-version-check install \
             --no-deps --no-build-isolation -e ./pyramid_components
+
+COPY --from=readme-build --chown=0:0 /build/out/ /opt/warehouse/readme/
 
 # Copy our compiled static files. These should overlay cleanly on top of the
 # virtual environment and even when that gets invalidated, copything these is
