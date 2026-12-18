@@ -11,6 +11,7 @@ import pytest
 from google.cloud.bigquery import Client, SchemaField, Table
 from wtforms import Field, Form, StringField
 
+from warehouse import readme
 from warehouse.accounts.models import WebAuthn
 from warehouse.observations.models import ObservationKind
 from warehouse.packaging.interfaces import IFileStorage
@@ -30,7 +31,7 @@ from warehouse.packaging.tasks import (
     update_description_html,
     update_release_description,
 )
-from warehouse.utils import readme
+from warehouse.readme import _renderer
 from warehouse.utils.row_counter import compute_row_counts
 
 from ...common.db.packaging import (
@@ -336,17 +337,12 @@ class TestReconcileFileStorages:
         assert file.cached is True
 
 
-def test_update_description_html(monkeypatch, db_request):
-    current_version = "24.0"
-    previous_version = "23.0"
+def test_update_description_html(db_request):
+    current_version = readme.renderer_version()
 
-    monkeypatch.setattr(readme, "renderer_version", lambda: current_version)
-
-    descriptions = [
-        DescriptionFactory.create(html="rendered", rendered_by=current_version),
-        DescriptionFactory.create(html="not this one", rendered_by=previous_version),
-        DescriptionFactory.create(html="", rendered_by=""),  # Initial migration state
-    ]
+    DescriptionFactory.create(raw="current", html="keep", rendered_by=current_version)
+    DescriptionFactory.create(raw="old", html="replace", rendered_by="23.0")
+    DescriptionFactory.create(raw="initial", html="", rendered_by="")
 
     update_description_html(db_request)
 
@@ -355,15 +351,137 @@ def test_update_description_html(monkeypatch, db_request):
             Description.raw, Description.html, Description.rendered_by
         ).all()
     ) == {
-        (descriptions[0].raw, "rendered", current_version),
-        (descriptions[1].raw, readme.render(descriptions[1].raw), current_version),
-        (descriptions[2].raw, readme.render(descriptions[2].raw), current_version),
+        ("current", "keep", current_version),
+        ("old", "<p>old</p>\n", current_version),
+        ("initial", "<p>initial</p>\n", current_version),
     }
+
+
+@pytest.mark.parametrize(
+    "content_type", ["text/x-rst", None, "", "TEXT/X-RST; charset=UTF-8"]
+)
+def test_update_description_html_after_rst_suspension(db_request, content_type):
+    description = DescriptionFactory.create(
+        raw=":emphasis:`hello`",
+        content_type=content_type,
+        html="<pre>:emphasis:`hello`</pre>",
+        rendered_by=readme.renderer_version(),
+    )
+
+    update_description_html(db_request)
+    assert description.html == "<pre>:emphasis:`hello`</pre>"
+
+    # The one-time repair marks suspended renders stale after deployment.
+    description.rendered_by = ""
+    update_description_html(db_request)
+
+    assert description.html == "<p><em>hello</em></p>\n"
+    assert description.rendered_by == readme.renderer_version()
+
+
+def test_update_description_html_unencodable_rst(db_request):
+    description = DescriptionFactory.create(
+        raw=".. |x| unicode:: U+D800\n\n|x|",
+        content_type="text/x-rst",
+        html="old",
+        rendered_by="old",
+    )
+    update_description_html(db_request)
+    assert description.html == ".. |x| unicode:: U+D800<br><br>|x|"
+    assert description.rendered_by == readme.renderer_version()
+
+
+@pytest.mark.parametrize("content_type", ["text/plain", "text/x-rst"])
+def test_update_description_html_plaintext_rejected(
+    db_request, monkeypatch, content_type
+):
+    rejected = DescriptionFactory.create(
+        content_type=content_type,
+        raw=".. unknown:: bad",
+        html="keep",
+        rendered_by="old",
+    )
+    other = DescriptionFactory.create(
+        content_type="text/x-rst", raw="safe", html="before", rendered_by="old"
+    )
+    original_clean = _renderer.clean
+
+    def reject_plaintext(html, *, tags):
+        if tags == {"br"}:
+            return None
+        return original_clean(html, tags=tags)
+
+    monkeypatch.setattr(_renderer, "clean", reject_plaintext)
+    update_description_html(db_request)
+    db_request.db.flush()
+    assert (rejected.html, rejected.rendered_by) == ("keep", "old")
+    assert (other.html, other.rendered_by) == (
+        "<p>safe</p>\n",
+        readme.renderer_version(),
+    )
+
+
+def test_update_description_html_retries_after_render_limit(
+    monkeypatch, db_request, metrics
+):
+    previous = DescriptionFactory.create(
+        raw="__hello__", content_type="text/markdown", html="replace", rendered_by="old"
+    )
+    failed = DescriptionFactory.create(raw="x" * 100, html="keep", rendered_by="old")
+    with monkeypatch.context() as patch:
+        patch.setattr(_renderer, "_INPUT_LIMIT", 50)
+        update_description_html(db_request)
+
+    assert previous.html == "<p><strong>hello</strong></p>\n"
+    assert previous.rendered_by == readme.renderer_version()
+    assert (failed.html, failed.rendered_by) == ("keep", "old")
+    assert (
+        metrics.timed.call_args_list
+        == [call("warehouse.readme.render", tags=["source:backfill"])] * 2
+    )
+    metrics.increment.assert_has_calls(
+        [
+            call("warehouse.readme.backfill.success"),
+            call("warehouse.readme.backfill.failed", tags=["reason:input-limit"]),
+        ],
+        any_order=True,
+    )
+
+    update_description_html(db_request)
+    assert failed.html == f"<p>{failed.raw}</p>\n"
+    assert failed.rendered_by == readme.renderer_version()
+
+
+def test_backfill_does_not_log_guest_details(db_request, metrics, mocker):
+    description = DescriptionFactory.create(raw="body", html="keep", rendered_by="old")
+    logger = mocker.patch("warehouse.packaging.tasks.logger")
+    error = readme.GuestRenderError("UntrustedType", "private data", stage="render")
+    mocker.patch.object(readme, "render", side_effect=error)
+
+    update_description_html(db_request)
+
+    metrics.increment.assert_called_once_with(
+        "warehouse.readme.backfill.failed", tags=["reason:guest"]
+    )
+    logger.warning.assert_called_once_with(
+        "Description render failed", description_id=description.id, reason="guest"
+    )
+
+
+def test_update_release_description_plaintext_rejected(db_request, mocker):
+    description = DescriptionFactory.create(
+        content_type="text/plain", raw="bad", html="keep", rendered_by="old"
+    )
+    release = ReleaseFactory.create(description=description)
+    mocker.patch.object(_renderer, "clean", return_value=None)
+    with pytest.raises(readme.RenderError, match="Plaintext description rejected"):
+        update_release_description(mocker.sentinel.task, db_request, release.id)
+    assert (description.html, description.rendered_by) == ("keep", "old")
 
 
 def test_update_release_description(db_request, mocker):
     description = DescriptionFactory.create(
-        raw="rst\n===\n\nbody text",
+        raw="**body text**",
         html="",
         rendered_by="0.0",
     )
@@ -372,7 +490,7 @@ def test_update_release_description(db_request, mocker):
     update_release_description(mocker.sentinel.task, db_request, release.id)
 
     updated_description = db_request.db.get(Description, description.id)
-    assert updated_description.html == "<pre>rst<br>===<br><br>body text</pre>"
+    assert updated_description.html == "<p><strong>body text</strong></p>\n"
     assert updated_description.rendered_by == readme.renderer_version()
 
 

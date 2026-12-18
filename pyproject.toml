@@ -223,6 +223,7 @@ ignore = [
 # T201: These scripts/helpers are fine to call print
 "bin/*.py" = ["INP001", "T201"]
 "dev/*.py" = ["INP001", "T201"]
+"readme-wasm/src/*.py" = ["INP001"]
 "docs/**/*.py" = ["INP001"]
 ".github/codeql/custom-queries/python/**/*.py" = ["INP001"]
 

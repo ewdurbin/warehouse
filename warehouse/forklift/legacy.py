@@ -40,6 +40,7 @@ from pyramid.view import view_config
 from sqlalchemy import and_, exists, func, orm, text
 from sqlalchemy.exc import MultipleResultsFound, NoResultFound
 
+from warehouse import readme
 from warehouse.admin.flags import AdminFlagValue
 from warehouse.attestations.errors import AttestationUploadError
 from warehouse.attestations.interfaces import IIntegrityService
@@ -72,7 +73,7 @@ from warehouse.packaging.models import (
 )
 from warehouse.packaging.tasks import sync_file_to_cache, update_bigquery_release_files
 from warehouse.rate_limiting.interfaces import RateLimiterException
-from warehouse.utils import readme, scanner, zipfiles
+from warehouse.utils import scanner, zipfiles
 from warehouse.utils.release import strip_keywords
 from warehouse.utils.wheel import (
     InvalidWheelEntryPointsError,
@@ -936,9 +937,20 @@ def file_upload(request):
     if meta.description:
         description_content_type = meta.description_content_type or "text/x-rst"
 
-        rendered = readme.render(
-            meta.description, description_content_type, use_fallback=False
-        )
+        try:
+            with request.metrics.timed(
+                "warehouse.readme.render", tags=["source:upload"]
+            ):
+                rendered = readme.render(
+                    meta.description, description_content_type, use_fallback=False
+                )
+        except readme.RenderError as exc:
+            request.metrics.increment(
+                "warehouse.upload.failed", tags=[f"reason:description-{exc.reason}"]
+            )
+            if isinstance(exc, readme.RenderLimitError):
+                raise _exc_with_message(HTTPBadRequest, str(exc)) from None
+            raise
 
         # Uploading should prevent broken rendered descriptions.
         if rendered is None:

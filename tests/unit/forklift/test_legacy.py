@@ -24,7 +24,11 @@ import psycopg
 import pytest
 
 from pypi_attestations import Attestation, Envelope, VerificationMaterial
-from pyramid.httpexceptions import HTTPBadRequest, HTTPForbidden, HTTPTooManyRequests
+from pyramid.httpexceptions import (
+    HTTPBadRequest,
+    HTTPForbidden,
+    HTTPTooManyRequests,
+)
 from sqlalchemy import and_, event, exists, func, select
 from sqlalchemy.orm import joinedload
 from trove_classifiers import classifiers
@@ -33,6 +37,7 @@ from webob.multidict import MultiDict
 
 import warehouse.constants
 
+from warehouse import readme
 from warehouse.accounts.utils import UserContext
 from warehouse.attestations.interfaces import IIntegrityService
 from warehouse.classifiers.models import Classifier
@@ -60,6 +65,7 @@ from warehouse.packaging.models import (
 from warehouse.packaging.services import LocalArchiveFileStorage
 from warehouse.packaging.tasks import sync_file_to_cache, update_bigquery_release_files
 from warehouse.rate_limiting import DummyRateLimiter
+from warehouse.readme import _renderer
 from warehouse.utils.scanner import YaraMatch
 
 from ...common.db.accounts import EmailFactory, UserFactory
@@ -1452,43 +1458,13 @@ class TestFileUpload:
             "See /the/docs/url/ for more information."
         )
 
-    @pytest.mark.parametrize(
-        ("description_content_type", "description", "message"),
-        [
-            (
-                "text/x-rst",
-                ".. invalid-directive::",
-                (
-                    "400 The description failed to render for 'text/x-rst'. "
-                    "See /the/docs/url/ for more information."
-                ),
-            ),
-            (
-                None,
-                ".. invalid-directive::",
-                (
-                    "400 The description failed to render in the default format "
-                    "of reStructuredText. "
-                    "See /the/docs/url/ for more information."
-                ),
-            ),
-        ],
-    )
-    def test_fails_invalid_render(
-        self,
-        pyramid_config,
-        db_request,
-        description_content_type,
-        description,
-        message,
-        mocker,
+    @pytest.fixture
+    def description_upload(
+        self, pyramid_config, pyramid_services, db_request, storage_service, mocker
     ):
-        # RST rendering is temporarily disabled, so simulate a renderer failure
-        # to exercise the upload error handling independently of the format.
-        mocker.patch("warehouse.forklift.legacy.readme.render", return_value=None)
-        user = UserFactory.create()
-        EmailFactory.create(user=user)
+        user = UserFactory.create(with_verified_primary_email=True)
         pyramid_config.testing_securitypolicy(identity=user)
+        pyramid_services.register_service(storage_service, IFileStorage, name="archive")
         db_request.user = user
         db_request.user_agent = "warehouse-tests/6.6.6"
 
@@ -1498,31 +1474,127 @@ class TestFileUpload:
                 "name": "example",
                 "version": "1.0",
                 "filetype": "sdist",
-                "md5_digest": "a fake md5 digest",
+                "md5_digest": _TAR_GZ_PKG_MD5,
                 "content": _content_field(
                     filename="example-1.0.tar.gz",
                     file=io.BytesIO(_TAR_GZ_PKG_TESTDATA),
                     type="application/tar",
                 ),
-                "description": description,
+                "description": "body",
             }
         )
-        if description_content_type is not None:
-            db_request.POST.add("description_content_type", description_content_type)
-
         db_request.user_docs_url = mocker.Mock(return_value="/the/docs/url/")
+        return db_request
+
+    @pytest.mark.parametrize(
+        ("content_type", "expected"),
+        [
+            (None, "<p>__hello__</p>\n"),
+            ("text/x-rst", "<p>__hello__</p>\n"),
+            ("text/markdown", "<p><strong>hello</strong></p>\n"),
+            ("text/plain", "<pre>__hello__</pre>"),
+        ],
+    )
+    def test_renders_description(self, description_upload, content_type, expected):
+        # Only Markdown treats double underscores as strong emphasis.
+        description_upload.POST["description"] = "__hello__"
+        if content_type is not None:
+            description_upload.POST["description_content_type"] = content_type
+
+        assert legacy.file_upload(description_upload).status_code == 200
+
+        description = description_upload.db.query(Release).one().description
+        assert description.content_type == content_type
+        assert description.html == expected
+        assert description.rendered_by == readme.renderer_version()
+
+    @pytest.mark.parametrize(
+        ("content_type", "message"),
+        [
+            (
+                "text/x-rst",
+                (
+                    "400 The description failed to render for 'text/x-rst'. "
+                    "See /the/docs/url/ for more information."
+                ),
+            ),
+            (
+                None,
+                (
+                    "400 The description failed to render in the default format "
+                    "of reStructuredText. See /the/docs/url/ for more information."
+                ),
+            ),
+        ],
+    )
+    def test_fails_invalid_render(self, description_upload, content_type, message):
+        description_upload.POST["description"] = ".. invalid-directive::"
+        if content_type is not None:
+            description_upload.POST["description_content_type"] = content_type
 
         with pytest.raises(HTTPBadRequest) as excinfo:
-            legacy.file_upload(db_request)
+            legacy.file_upload(description_upload)
 
-        resp = excinfo.value
-
-        assert resp.status_code == 400
-        assert resp.status == message
-
-        db_request.user_docs_url.assert_called_once_with(
+        assert excinfo.value.status == message
+        description_upload.metrics.increment.assert_called_with(
+            "warehouse.upload.failed", tags=["reason:invalid-description"]
+        )
+        description_upload.user_docs_url.assert_called_once_with(
             "/project-management/project-descriptions/",
             anchor="specifying-the-long-description",
+        )
+
+    @pytest.mark.parametrize(
+        ("limit", "reason", "message"),
+        [
+            (
+                "_INPUT_LIMIT",
+                "input-limit",
+                "400 Description exceeds the rendering size limit.",
+            ),
+            (
+                "_OUTPUT_LIMIT",
+                "output-limit",
+                "400 Rendered description exceeds the size limit.",
+            ),
+            (
+                "_TIMEOUT",
+                "timeout",
+                "400 Description exceeds the rendering time limit.",
+            ),
+        ],
+    )
+    def test_render_limit(
+        self, description_upload, monkeypatch, limit, reason, message
+    ):
+        monkeypatch.setattr(_renderer, limit, 0)
+        with pytest.raises(HTTPBadRequest) as excinfo:
+            legacy.file_upload(description_upload)
+
+        assert excinfo.value.status == message
+        description_upload.user_docs_url.assert_not_called()
+        description_upload.metrics.timed.assert_any_call(
+            "warehouse.readme.render", tags=["source:upload"]
+        )
+        description_upload.metrics.increment.assert_called_with(
+            "warehouse.upload.failed", tags=[f"reason:description-{reason}"]
+        )
+
+    def test_rejects_unencodable_rst(self, description_upload):
+        description_upload.POST["description"] = ".. |x| unicode:: U+D800\n\n|x|"
+        with pytest.raises(HTTPBadRequest) as excinfo:
+            legacy.file_upload(description_upload)
+        assert "failed to render in the default format" in excinfo.value.status
+        assert "UnicodeEncodeError" not in excinfo.value.status
+
+    def test_render_failure_propagates(self, description_upload, mocker):
+        mocker.patch.object(_renderer, "_execute", side_effect=OSError)
+        with pytest.raises(readme.RenderError) as excinfo:
+            legacy.file_upload(description_upload)
+
+        assert isinstance(excinfo.value.__cause__, OSError)
+        description_upload.metrics.increment.assert_called_with(
+            "warehouse.upload.failed", tags=["reason:description-internal"]
         )
 
     @pytest.mark.parametrize(
@@ -1679,7 +1751,7 @@ class TestFileUpload:
                 "filetype": "sdist",
                 "pyversion": "source",
                 "content": content,
-                "description": ".. invalid-directive::",
+                "description": "**valid description**",
                 "keywords": "keyword1, keyword2",
                 "license_expression": "MIT OR Apache-2.0",
             }
@@ -1770,7 +1842,7 @@ class TestFileUpload:
                     "name": project.name,
                     "version": release.version,
                     "summary": None,
-                    "description": ".. invalid-directive::",
+                    "description": "**valid description**",
                     "author": None,
                     "description_content_type": description_content_type,
                     "author_email": None,

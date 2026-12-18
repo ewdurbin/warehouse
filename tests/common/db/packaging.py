@@ -8,6 +8,7 @@ import factory
 import faker
 import packaging.utils
 
+from warehouse import readme
 from warehouse.observations.models import ObservationKind
 from warehouse.packaging.models import (
     Dependency,
@@ -23,7 +24,6 @@ from warehouse.packaging.models import (
     Role,
     RoleInvitation,
 )
-from warehouse.utils import readme
 
 from ..attestations import fake_provenance
 from .accounts import UserFactory

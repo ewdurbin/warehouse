@@ -2,8 +2,7 @@
 
 from sqlalchemy.orm import Mapped, mapped_column
 
-from warehouse import db
-from warehouse.utils import readme
+from warehouse import db, readme
 from warehouse.utils.attrs import make_repr
 
 
