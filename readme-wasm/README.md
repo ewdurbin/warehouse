@@ -1,5 +1,10 @@
 # Embedded README rendering prototype
 
+Build the standard Warehouse image with BuildKit. All calls to
+`warehouse.readme.render` use Wasmtime, including sponsor Markdown,
+plaintext and fallback. Uploads with no explicit type use reStructuredText.
+Deploying this change would restore strict RST validation immediately.
+
 Run `make build-readme` to build just the renderer. `make tests` rebuilds
 the development image when files under `readme-wasm/src/` change.
 
@@ -70,8 +75,10 @@ malformed responses and traps.
 Each worker process runs one guest at a time. Concurrent callers wait for
 the shared engine before starting the four-second deadline, which covers
 both Markdown stages. The limits are 1 MiB of UTF-8 input, 8 MiB of output
-per stage and 256 MiB of linear memory per instance. The limits do not cap
-native RSS or sanitizer time. Wasmtime and nh3 run with application privileges.
+per stage and 256 MiB of linear memory per instance. Uploads that exceed a
+size limit or the deadline return 400. Unexpected renderer failures follow
+Warehouse's normal error handling. The limits do not cap native RSS or
+sanitizer time. Wasmtime and nh3 run with application privileges.
 
 ## Updating dependencies
 
@@ -122,3 +129,8 @@ The pinned 51.0.0 wheel predates security fixes in
 [51.0.1](https://github.com/bytecodealliance/wasmtime/releases/tag/v51.0.1)
 and [51.0.2](https://github.com/bytecodealliance/wasmtime/releases/tag/v51.0.2).
 Upgrade the wheel and CLI together to a patched release before deployment.
+
+Review the embedding entry points and audit shared snapshot state, including
+CPython's hash secret.
+Validate amd64, worker concurrency, worst-case resource use, failure metrics
+and backfill throughput before deploying.
