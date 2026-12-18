@@ -1,0 +1,13 @@
+[package]
+name = "warehouse-comrak"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# The Python guest handles syntax highlighting with Pygments.
+comrak = { version = "=0.54.0", default-features = false, features = ["shortcodes"] }
+
+[profile.release]
+strip = true
+panic = "abort"

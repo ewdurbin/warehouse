@@ -109,6 +109,28 @@ USER docs
 
 
 
+# Compile the Markdown parser for WASI, without the Python extension or CLI.
+FROM rust:1.98.1-slim-trixie AS comrak-wasi
+WORKDIR /build
+RUN rustup target add wasm32-wasip1
+COPY readme-wasm/src/comrak/Cargo.toml readme-wasm/src/comrak/Cargo.lock ./
+COPY readme-wasm/src/comrak/src/ src/
+RUN cargo fetch --locked --target wasm32-wasip1
+RUN --network=none cargo build --frozen --release --target wasm32-wasip1 && \
+    cp target/wasm32-wasip1/release/warehouse-comrak.wasm /comrak.wasm
+RUN --network=none <<'EOF'
+set -eu
+for crate in "$CARGO_HOME"/registry/src/*/*; do
+    dest="/notices/$(basename "$crate")"
+    mkdir -p "$dest"
+    for file in "$crate"/LICENSE* "$crate"/COPYING* "$crate"/NOTICE*; do
+        if [ -f "$file" ]; then
+            cp "$file" "$dest/"
+        fi
+    done
+done
+EOF
+
 # Now we're going to build our actual application image
 FROM base
 
@@ -201,7 +223,8 @@ COPY --from=static /opt/warehouse/src/warehouse/admin/static/dist/ /opt/warehous
 # NOTE: We copy bin/release on it's own so that we can still exclude the rest
 #       of the bin/ directory when we copy over everything else.
 COPY bin/release /opt/warehouse/src/bin/release
-COPY --exclude=requirements \
+COPY --exclude=readme-wasm \
+     --exclude=requirements \
      --exclude=bin \
      --exclude=docs \
      --exclude=babel.config.js \
