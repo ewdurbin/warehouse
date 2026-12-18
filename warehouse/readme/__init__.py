@@ -3,6 +3,7 @@
 """Render package descriptions and sponsor Markdown as sanitized HTML."""
 
 from email.message import EmailMessage
+from importlib.metadata import distribution
 
 from warehouse.readme import _renderer
 from warehouse.readme._renderer import GuestRenderError
@@ -13,6 +14,7 @@ __all__ = [
     "RenderError",
     "RenderLimitError",
     "render",
+    "renderer_version",
 ]
 
 _RENDERERS = {
@@ -67,3 +69,8 @@ def render(
     if content_type == "text/plain":
         return f"<pre>{rendered}</pre>"
     return rendered
+
+
+def renderer_version() -> str:
+    """Return the renderer version used for stored descriptions and backfills."""
+    return distribution("readme-renderer").version

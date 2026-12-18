@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from importlib import metadata
 from itertools import batched
 
 import pytest
@@ -39,6 +40,10 @@ def test_can_render_markdown():
 def test_failed_render_fallback(use_fallback):
     result = readme.render(".. invalid-directive:: <b>", use_fallback=use_fallback)
     assert result == (".. invalid-directive:: &lt;b&gt;" if use_fallback else None)
+
+
+def test_renderer_version():
+    assert readme.renderer_version() == metadata.version("readme-renderer")
 
 
 @pytest.mark.parametrize(

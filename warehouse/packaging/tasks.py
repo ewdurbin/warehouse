@@ -18,7 +18,7 @@ from requests.exceptions import RequestException
 from sqlalchemy import desc, func, select
 from sqlalchemy.orm import joinedload
 
-from warehouse import tasks
+from warehouse import readme, tasks
 from warehouse.accounts.interfaces import IUserService
 from warehouse.accounts.models import User, WebAuthn
 from warehouse.cache.interfaces import IQueryResultsCache
@@ -35,7 +35,6 @@ from warehouse.packaging.models import (
     Release,
 )
 from warehouse.packaging.typosnyper import typo_check_name
-from warehouse.utils import readme
 from warehouse.utils.row_counter import RowCount
 
 if typing.TYPE_CHECKING:
@@ -258,27 +257,46 @@ def compute_2fa_metrics(request):
     )
 
 
+def _update_description(description: Description, version: str) -> None:
+    html = readme.render(description.raw, description.content_type)
+    if html is None:
+        # Even plaintext was rejected. Keep the previous HTML and version.
+        raise readme.RenderError("Plaintext description rejected", reason="rejected")
+    description.html = html
+    description.rendered_by = version
+
+
 @tasks.task(ignore_result=True, acks_late=True)
 def update_description_html(request):
-    renderer_version = readme.renderer_version()
-
+    metrics = request.find_service(IMetricsService, context=None)
+    version = readme.renderer_version()
     descriptions = (
         request.db.query(Description)
-        .filter(Description.rendered_by != renderer_version)
+        .filter(Description.rendered_by != version)
         .yield_per(100)
         .limit(500)
     )
 
     for description in descriptions:
-        description.html = readme.render(description.raw, description.content_type)
-        description.rendered_by = renderer_version
+        try:
+            with metrics.timed("warehouse.readme.render", tags=["source:backfill"]):
+                _update_description(description, version)
+        except readme.RenderError as exc:
+            metrics.increment(
+                "warehouse.readme.backfill.failed", tags=[f"reason:{exc.reason}"]
+            )
+            logger.warning(
+                "Description render failed",
+                description_id=description.id,
+                reason=exc.reason,
+            )
+        else:
+            metrics.increment("warehouse.readme.backfill.success")
 
 
 @tasks.task(bind=True, ignore_result=True, acks_late=True)
 def update_release_description(_task, request, release_id):
     """Given a release_id, update the release description via readme-renderer."""
-    renderer_version = readme.renderer_version()
-
     release = (
         request.db.query(Release)
         .filter(Release.id == release_id)
@@ -286,10 +304,7 @@ def update_release_description(_task, request, release_id):
         .first()
     )
 
-    release.description.html = readme.render(
-        release.description.raw, release.description.content_type
-    )
-    release.description.rendered_by = renderer_version
+    _update_description(release.description, readme.renderer_version())
 
 
 @tasks.task(
